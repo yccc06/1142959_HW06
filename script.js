@@ -1,346 +1,289 @@
-/* =========================================================
- * 1142959_HW06 — 井字棋 Tic-Tac-Toe
- * ---------------------------------------------------------
- *  §0 常數與工具
- *  §1 經典模式 AI：完整 Minimax + Alpha-Beta + 深度權重 + 陷阱偏好
- *  §2 動態消失模式 AI：限深 Minimax + Alpha-Beta + 啟發式評分
- *  §3 Web Audio 合成音效
- *  §4 戰績與偏好（localStorage）
- *  §5 UI 元件與渲染
- *  §6 遊戲流程控制
- *  §7 事件綁定與初始化
- * ========================================================= */
 'use strict';
 
-/* =========================================================
- * §0 常數與工具
- * ========================================================= */
 const CONFIG = {
-  HUMAN: 'X',                 // 玩家先手
-  AI: 'O',                    // 電腦後手
-  MAX_PIECES: 3,              // 動態消失模式：每方場上最多 3 顆
-  BLITZ_MS: 5000,             // 極速限時：每步 5 秒
-  AI_DELAY_MIN: 300,          // 電腦思考延遲（ms）
+  HUMAN: 'X',
+  AI: 'O',
+  MAX_PIECES: 3,
+  BLITZ_MS: 5000,
+  AI_DELAY_MIN: 300,
   AI_DELAY_MAX: 450,
-  INF_DEPTH: 8,               // 動態消失模式搜尋深度（ply）
-  INF_MAX_MOVES: 60,          // 動態消失模式總手數上限 → 判和
+  INF_DEPTH: 8,
+  INF_MAX_MOVES: 60,
+  SPIN_DELAY: 380,
+  SPIN_MS: 560,
   KEY_STATS: '1142959_HW06.stats',
   KEY_PREFS: '1142959_HW06.prefs',
 };
 
-// 8 條連線
+const MODES = {
+  classic: { name: '經典不敗', en: 'Classic', win: 100, depth: Infinity, exact: true },
+  infinity: { name: '動態消失', en: 'Infinity', win: 1000, depth: CONFIG.INF_DEPTH, exact: false },
+  vortex: { name: '漩渦旋轉', en: 'Vortex', win: 100, depth: Infinity, exact: true },
+};
+
+const BADGES = [
+  { id: 'keeper', need: 3, name: '極限守門員', desc: '經典模式連續逼平電腦 3 場' },
+  { id: 'wall', need: 10, name: '鐵壁宗師', desc: '經典模式連續逼平電腦 10 場' },
+];
+
 const LINES = [
   [0, 1, 2], [3, 4, 5], [6, 7, 8],
   [0, 3, 6], [1, 4, 7], [2, 5, 8],
   [0, 4, 8], [2, 4, 6],
 ];
-// 每一格所屬的連線（加速勝負判定）
 const LINES_OF = Array.from({ length: 9 }, (_, i) => LINES.filter(l => l.includes(i)));
-// 位置權重：中心 3 > 角落 2 > 邊 1
 const POS_WEIGHT = [2, 1, 2, 1, 3, 1, 2, 1, 2];
-// 搜尋順序：中心 → 角 → 邊（好的順序能讓 Alpha-Beta 剪更多枝）
 const MOVE_ORDER = [4, 0, 2, 6, 8, 1, 3, 5, 7];
+const RING = [0, 1, 2, 5, 8, 7, 6, 3];
+const KEYMAP = { q: 0, w: 1, e: 2, a: 3, s: 4, d: 5, z: 6, c: 8 };
 
 const other = p => (p === 'X' ? 'O' : 'X');
-const coord = i => 'ABC'[i % 3] + (Math.floor(i / 3) + 1);   // 欄 A–C、列 1–3
+const coord = i => 'ABC'[i % 3] + (Math.floor(i / 3) + 1);
 const randInt = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
-/** 找出整盤的勝者與連線 */
-function findWin(board) {
-  for (const line of LINES) {
-    const [a, b, c] = line;
-    if (board[a] && board[a] === board[b] && board[a] === board[c]) {
-      return { player: board[a], line };
-    }
-  }
-  return null;
-}
-/** 只檢查剛落下的格子 i 是否讓 p 連線（搜尋中使用，較快） */
-function isWinAt(board, i, p) {
+function isWinAt(b, i, p) {
   for (const l of LINES_OF[i]) {
-    if (board[l[0]] === p && board[l[1]] === p && board[l[2]] === p) return true;
+    if (b[l[0]] === p && b[l[1]] === p && b[l[2]] === p) return true;
   }
   return false;
 }
 
+function linesOf(b) {
+  const out = [];
+  for (const line of LINES) {
+    const v = b[line[0]];
+    if (v && v === b[line[1]] && v === b[line[2]]) out.push({ player: v, line });
+  }
+  return out;
+}
 
-/* =========================================================
- * §1 經典模式 AI（3×3 完整搜尋 → 數學上 100% 不敗）
- *   分數（電腦 O 視角）：
- *     O 勝 = WIN − depth（越快贏越高）
- *     X 勝 = depth − WIN（越晚輸越好）
- *     和局 = 0
- *   同分 tie-break：陷阱數（玩家有幾種回應會直接輸）> 雙殺數 > 位置權重
- * ========================================================= */
-const ClassicAI = (() => {
-  const WIN = 100;
-  let nodes = 0;
-  let countFilled0 = 0;   // 根節點時棋盤已有的棋子數（用來判斷滿盤）
+function rotateRing(b) {
+  const nb = b.slice();
+  for (let k = 0; k < 8; k++) nb[RING[(k + 1) % 8]] = b[RING[k]];
+  return nb;
+}
 
-  function search(b, turn, depth, alpha, beta, last) {
-    nodes++;
-    if (last >= 0 && isWinAt(b, last, other(turn))) {
-      return other(turn) === 'O' ? WIN - depth : depth - WIN;
-    }
-    if (depth + countFilled0 >= 9) return 0;     // 棋盤已滿
+function ringNext(i) {
+  const k = RING.indexOf(i);
+  return k < 0 ? i : RING[(k + 1) % 8];
+}
 
-    if (turn === 'O') {                          // MAX：電腦
-      let best = -Infinity;
-      for (const i of MOVE_ORDER) {
-        if (b[i]) continue;
-        b[i] = 'O';
-        const s = search(b, 'X', depth + 1, alpha, beta, i);
-        b[i] = null;
-        if (s > best) best = s;
-        if (best > alpha) alpha = best;
-        if (alpha >= beta) break;                // β 剪枝
-      }
-      return best;
-    }
-    let best = Infinity;                         // MIN：玩家
-    for (const i of MOVE_ORDER) {
-      if (b[i]) continue;
-      b[i] = 'X';
-      const s = search(b, 'O', depth + 1, alpha, beta, i);
-      b[i] = null;
-      if (s < best) best = s;
-      if (best < beta) beta = best;
-      if (alpha >= beta) break;                  // α 剪枝
-    }
-    return best;
+function isFull(b) {
+  for (let i = 0; i < 9; i++) if (!b[i]) return false;
+  return true;
+}
+
+const Engine = (() => {
+  let stats = { nodes: 0, prunes: 0 };
+
+  function initial() {
+    return { b: Array(9).fill(null), q: { X: [], O: [] }, turn: 'X' };
   }
 
-  /** 雙殺數：落在 i 後，O 形成「兩子＋一空」的線有幾條 */
-  function forkBonus(b, i) {
-    b[i] = 'O';
-    let n = 0;
-    for (const l of LINES) {
-      let o = 0, e = 0;
-      for (const k of l) { if (b[k] === 'O') o++; else if (!b[k]) e++; }
-      if (o === 2 && e === 1) n++;
-    }
-    b[i] = null;
-    return n >= 2 ? 6 : n * 2;
-  }
-
-  /** 陷阱數：落在 i 後，玩家有幾種回應會讓電腦形成必勝 */
-  function trapCount(b, i) {
-    b[i] = 'O';
-    let traps = 0;
-    if (!isWinAt(b, i, 'O')) {
-      for (let r = 0; r < 9; r++) {
-        if (b[r]) continue;
-        b[r] = 'X';
-        if (!isWinAt(b, r, 'X')) {
-          const s = search(b, 'O', 2, -Infinity, Infinity, r);
-          if (s > 0) traps++;
-        }
-        b[r] = null;
-      }
-    }
-    b[i] = null;
-    return traps;
-  }
-
-  /** 分析目前盤面：回傳每個空格的精確 Minimax 分數與最佳落點 */
-  function analyze(board) {
-    const t0 = performance.now();
-    const b = board.slice();
-    countFilled0 = b.filter(Boolean).length;
-    nodes = 0;
-    const scores = {};
-    // 每個根節點用完整視窗搜尋 → 分數為精確值（X-Ray 才能正確顯示）
-    for (const i of MOVE_ORDER) {
-      if (b[i]) continue;
-      b[i] = 'O';
-      scores[i] = search(b, 'X', 1, -Infinity, Infinity, i);
-      b[i] = null;
-    }
-    const searched = nodes;
-
-    const top = Math.max(...Object.values(scores));
-    let best = -1, bestKey = -Infinity;
-    for (const k of Object.keys(scores)) {
-      const i = Number(k);
-      if (scores[i] !== top) continue;
-      const key = trapCount(b, i) * 10 + forkBonus(b, i) + POS_WEIGHT[i] + Math.random() * 0.5;
-      if (key > bestKey) { bestKey = key; best = i; }
-    }
-    return {
-      move: best, scores, nodes: searched,
-      ms: performance.now() - t0, win: WIN, depth: 9 - countFilled0, kind: 'classic',
-    };
-  }
-
-  return { analyze, WIN };
-})();
-
-
-/* =========================================================
- * §2 動態消失模式 AI（Infinity）
- *   規則：每方最多 3 顆；滿 3 顆時再落子，最早的那顆（FIFO 隊首）先移除。
- *   搜尋：限深 Minimax（預設 8 ply）+ Alpha-Beta + 走法排序
- *   評分：勝 = WIN − ply；非終局用啟發式（連線潛力、即將消失棋子打折、中心、威脅數）
- * ========================================================= */
-const InfinityAI = (() => {
-  const WIN = 1000;
-  let nodes = 0;
-  let maxDepth = CONFIG.INF_DEPTH;
-
-  /** 套用一步（可還原），回傳被移除的格子或 -1 */
-  function apply(st, i, p) {
-    const q = st.q[p];
+  function step(mode, st, i, p) {
+    const placed = st.b.slice();
+    const q = { X: st.q.X.slice(), O: st.q.O.slice() };
     let removed = -1;
-    if (q.length >= CONFIG.MAX_PIECES) {
-      removed = q.shift();
-      st.board[removed] = null;
-    }
-    st.board[i] = p;
-    q.push(i);
-    return removed;
-  }
-  function undo(st, i, p, removed) {
-    st.q[p].pop();
-    st.board[i] = null;
-    if (removed >= 0) {
-      st.board[removed] = p;
-      st.q[p].unshift(removed);
-    }
-  }
+    let rotated = false;
+    let result = null;
+    let lines = [];
 
-  /** p 下一手能直接獲勝的格子數（已考慮自己最舊棋子會消失） */
-  function countThreats(st, p) {
-    let n = 0;
-    for (let c = 0; c < 9; c++) {
-      if (st.board[c]) continue;
-      const r = apply(st, c, p);
-      if (isWinAt(st.board, c, p)) n++;
-      undo(st, c, p, r);
+    if (mode === 'infinity' && q[p].length >= CONFIG.MAX_PIECES) {
+      removed = q[p].shift();
+      placed[removed] = null;
     }
-    return n;
-  }
+    placed[i] = p;
+    q[p].push(i);
 
-  /** 啟發式局面評分（O 視角）；toMove = 下一手輪到誰 */
-  function evaluate(st, toMove) {
-    const b = st.board;
-    const oDoom = st.q.O.length >= CONFIG.MAX_PIECES ? st.q.O[0] : -1;
-    const xDoom = st.q.X.length >= CONFIG.MAX_PIECES ? st.q.X[0] : -1;
-    let s = 0;
-
-    for (const l of LINES) {
-      let o = 0, x = 0, od = false, xd = false;
-      for (const k of l) {
-        if (b[k] === 'O') { o++; if (k === oDoom) od = true; }
-        else if (b[k] === 'X') { x++; if (k === xDoom) xd = true; }
-      }
-      if (o && x) continue;                       // 被封死的線沒有價值
-      if (o === 2) s += od ? 6 : 24;              // 含即將消失的棋子 → 打折
-      else if (o === 1) s += od ? 1 : 4;
-      if (x === 2) s -= xd ? 6 : 24;
-      else if (x === 1) s -= xd ? 1 : 4;
+    let b = placed;
+    if (isWinAt(placed, i, p)) {
+      result = p;
+      lines = linesOf(placed).filter(w => w.player === p);
+    } else if (mode === 'vortex' && p === 'O') {
+      b = rotateRing(placed);
+      rotated = true;
+      lines = linesOf(b);
+      const xs = lines.some(w => w.player === 'X');
+      const os = lines.some(w => w.player === 'O');
+      if (xs && os) result = 'draw';
+      else if (os) result = 'O';
+      else if (xs) result = 'X';
     }
-    if (b[4] === 'O') s += 6; else if (b[4] === 'X') s -= 6;
+    if (!result && mode !== 'infinity' && isFull(b)) result = 'draw';
 
-    // 威脅：輪到的一方若有直接勝點 ≈ 勝；對手有 2 個以上勝點 ≈ 擋不住
-    const oT = countThreats(st, 'O');
-    const xT = countThreats(st, 'X');
-    if (toMove === 'O') {
-      if (oT > 0) s += 400; else if (xT >= 2) s -= 300; else s -= xT * 30;
-    } else {
-      if (xT > 0) s -= 400; else if (oT >= 2) s += 300; else s += oT * 30;
-    }
-    return s;
+    return { st: { b, q, turn: other(p) }, result, removed, rotated, lines, placed };
   }
 
-  /** 走法排序：致勝 > 阻擋 > 位置權重 */
-  function orderMoves(st, p) {
-    const list = [];
+  function terminalScore(result, depth, W) {
+    if (result === 'O') return W - depth;
+    if (result === 'X') return depth - W;
+    return 0;
+  }
+
+  function order(mode, st) {
+    const p = st.turn;
     const opp = other(p);
+    const list = [];
     for (const i of MOVE_ORDER) {
-      if (st.board[i]) continue;
+      if (st.b[i]) continue;
       let pri = POS_WEIGHT[i];
-      let r = apply(st, i, p);
-      if (isWinAt(st.board, i, p)) pri += 100;
-      undo(st, i, p, r);
-      r = apply(st, i, opp);
-      if (isWinAt(st.board, i, opp)) pri += 50;
-      undo(st, i, opp, r);
+      if (step(mode, st, i, p).result === p) pri += 100;
+      if (step(mode, st, i, opp).result === opp) pri += 50;
       list.push([i, pri]);
     }
     list.sort((a, b) => b[1] - a[1]);
     return list.map(e => e[0]);
   }
 
-  function search(st, turn, depth, alpha, beta) {
-    nodes++;
-    if (depth >= maxDepth) return evaluate(st, turn);
-    const moves = orderMoves(st, turn);
-    const maximizing = turn === 'O';
-    let best = maximizing ? -Infinity : Infinity;
+  function countThreats(mode, st, p) {
+    let n = 0;
+    for (let c = 0; c < 9; c++) {
+      if (st.b[c]) continue;
+      if (step(mode, st, c, p).result === p) n++;
+    }
+    return n;
+  }
 
-    for (const i of moves) {
-      const r = apply(st, i, turn);
-      let s;
-      if (isWinAt(st.board, i, turn)) {
-        s = maximizing ? WIN - (depth + 1) : -(WIN - (depth + 1));
-      } else {
-        s = search(st, other(turn), depth + 1, alpha, beta);
+  function heuristic(mode, st) {
+    const b = st.b;
+    const oDoom = st.q.O.length >= CONFIG.MAX_PIECES ? st.q.O[0] : -1;
+    const xDoom = st.q.X.length >= CONFIG.MAX_PIECES ? st.q.X[0] : -1;
+    let s = 0;
+    for (const l of LINES) {
+      let o = 0, x = 0, od = false, xd = false;
+      for (const k of l) {
+        if (b[k] === 'O') { o++; if (k === oDoom) od = true; }
+        else if (b[k] === 'X') { x++; if (k === xDoom) xd = true; }
       }
-      undo(st, i, turn, r);
+      if (o && x) continue;
+      if (o === 2) s += od ? 6 : 24;
+      else if (o === 1) s += od ? 1 : 4;
+      if (x === 2) s -= xd ? 6 : 24;
+      else if (x === 1) s -= xd ? 1 : 4;
+    }
+    if (b[4] === 'O') s += 6;
+    else if (b[4] === 'X') s -= 6;
 
-      if (maximizing) {
+    const oT = countThreats(mode, st, 'O');
+    const xT = countThreats(mode, st, 'X');
+    if (st.turn === 'O') {
+      if (oT > 0) s += 400;
+      else if (xT >= 2) s -= 300;
+      else s -= xT * 30;
+    } else {
+      if (xT > 0) s -= 400;
+      else if (oT >= 2) s += 300;
+      else s += oT * 30;
+    }
+    return s;
+  }
+
+  function search(mode, st, depth, alpha, beta, limit) {
+    stats.nodes++;
+    if (depth >= limit) return heuristic(mode, st);
+    const W = MODES[mode].win;
+    const max = st.turn === 'O';
+    let best = max ? -Infinity : Infinity;
+    for (const i of order(mode, st)) {
+      const r = step(mode, st, i, st.turn);
+      const s = r.result
+        ? terminalScore(r.result, depth + 1, W)
+        : search(mode, r.st, depth + 1, alpha, beta, limit);
+      if (max) {
         if (s > best) best = s;
         if (best > alpha) alpha = best;
       } else {
         if (s < best) best = s;
         if (best < beta) beta = best;
       }
-      if (alpha >= beta) break;                   // Alpha-Beta 剪枝
+      if (alpha >= beta) {
+        stats.prunes++;
+        break;
+      }
     }
-    return best;
+    return Number.isFinite(best) ? best : 0;
   }
 
-  function analyze(board, queues, depth = CONFIG.INF_DEPTH) {
-    const t0 = performance.now();
-    maxDepth = depth;
-    nodes = 0;
-    const st = { board: board.slice(), q: { X: queues.X.slice(), O: queues.O.slice() } };
-    const scores = {};
-
-    for (const i of orderMoves(st, 'O')) {
-      const r = apply(st, i, 'O');
-      scores[i] = isWinAt(st.board, i, 'O')
-        ? WIN - 1
-        : search(st, 'X', 1, -Infinity, Infinity);   // 完整視窗 → 每格精確分數
-      undo(st, i, 'O', r);
+  function forkBonus(b) {
+    let n = 0;
+    for (const l of LINES) {
+      let o = 0, e = 0;
+      for (const k of l) {
+        if (b[k] === 'O') o++;
+        else if (!b[k]) e++;
+      }
+      if (o === 2 && e === 1) n++;
     }
+    return n >= 2 ? 6 : n * 2;
+  }
 
-    // 同分時：偏好製造更多威脅 + 中心/角落
+  function tieBreak(mode, r) {
+    if (r.result) return 0;
+    if (mode === 'infinity') return countThreats(mode, r.st, 'O') * 5;
+    let traps = 0;
+    for (let j = 0; j < 9; j++) {
+      if (r.st.b[j]) continue;
+      const r2 = step(mode, r.st, j, 'X');
+      if (r2.result) continue;
+      if (search(mode, r2.st, 2, -Infinity, Infinity, Infinity) > 0) traps++;
+    }
+    return traps * 10 + (mode === 'classic' ? forkBonus(r.st.b) : 0);
+  }
+
+  function analyze(mode, st) {
+    const t0 = performance.now();
+    stats = { nodes: 0, prunes: 0 };
+    const W = MODES[mode].win;
+    const limit = MODES[mode].depth;
+    const scores = {};
+    const children = {};
+
+    for (const i of order(mode, st)) {
+      const r = step(mode, st, i, 'O');
+      children[i] = r;
+      scores[i] = r.result
+        ? terminalScore(r.result, 1, W)
+        : search(mode, r.st, 1, -Infinity, Infinity, limit);
+    }
+    const counted = { ...stats };
+
     const top = Math.max(...Object.values(scores));
-    let best = -1, bestKey = -Infinity;
+    let best = -1;
+    let bestKey = -Infinity;
     for (const k of Object.keys(scores)) {
       const i = Number(k);
       if (scores[i] !== top) continue;
-      const r = apply(st, i, 'O');
-      const key = countThreats(st, 'O') * 5 + POS_WEIGHT[i] + Math.random() * 0.5;
-      undo(st, i, 'O', r);
-      if (key > bestKey) { bestKey = key; best = i; }
+      const key = tieBreak(mode, children[i]) + POS_WEIGHT[i] + Math.random() * 0.5;
+      if (key > bestKey) {
+        bestKey = key;
+        best = i;
+      }
     }
     return {
-      move: best, scores, nodes,
-      ms: performance.now() - t0, win: WIN, depth: maxDepth, kind: 'infinity',
+      move: best,
+      scores,
+      value: top,
+      nodes: counted.nodes,
+      prunes: counted.prunes,
+      ms: performance.now() - t0,
+      win: W,
+      depth: limit,
     };
   }
 
-  return { analyze, WIN };
+  function evaluate(mode, st) {
+    stats = { nodes: 0, prunes: 0 };
+    return search(mode, st, 0, -Infinity, Infinity, MODES[mode].depth);
+  }
+
+  return { initial, step, analyze, evaluate };
 })();
 
-
-/* =========================================================
- * §3 Web Audio API 合成音效（無外部音檔）
- * ========================================================= */
 const Sound = (() => {
-  let ctx = null, master = null, enabled = true;
+  let ctx = null;
+  let master = null;
+  let enabled = true;
 
   function ensure() {
     if (!enabled) return null;
@@ -350,7 +293,6 @@ const Sound = (() => {
       ctx = new AC();
       master = ctx.createGain();
       master.gain.value = 0.55;
-      // 輕微低通，讓聲音柔和
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
       lp.frequency.value = 5200;
@@ -361,7 +303,6 @@ const Sound = (() => {
     return ctx;
   }
 
-  /** 單一音：快速起音 + 指數衰減，可選滑音 */
   function tone({ freq, type = 'sine', start = 0, dur = 0.2, vol = 0.2, attack = 0.006, glide = null }) {
     const c = ensure();
     if (!c) return;
@@ -381,93 +322,127 @@ const Sound = (() => {
   }
 
   return {
-    get enabled() { return enabled; },
-    setEnabled(v, fromGesture = false) { enabled = v; if (v && fromGesture) ensure(); },
+    setEnabled(v, fromGesture = false) {
+      enabled = v;
+      if (v && fromGesture) ensure();
+    },
     unlock() { ensure(); },
-    // 落子：清脆主音 + 泛音 + 低頻「木頭感」
     place(p) {
       const f = p === 'X' ? 880 : 659.25;
       tone({ freq: f, dur: 0.22, vol: 0.2 });
       tone({ freq: f * 2, type: 'triangle', dur: 0.08, vol: 0.05 });
       tone({ freq: f / 2, dur: 0.12, vol: 0.09, glide: f / 2.4 });
     },
-    // 即將消失：高音雙響微光
     warn() {
       tone({ freq: 1318.5, dur: 0.12, vol: 0.05 });
       tone({ freq: 1760, start: 0.09, dur: 0.16, vol: 0.04 });
     },
-    // 棋子消失：下滑音
     vanish() { tone({ freq: 740, glide: 220, dur: 0.38, vol: 0.08, type: 'triangle' }); },
-    // 倒數滴答
+    spin() {
+      tone({ freq: 260, glide: 620, dur: 0.5, vol: 0.07, type: 'triangle', attack: 0.08 });
+      tone({ freq: 390, glide: 930, dur: 0.5, vol: 0.035, type: 'sine', attack: 0.1, start: 0.03 });
+    },
     tick(urgent) {
       tone({ freq: urgent ? 1480 : 1046.5, type: 'triangle', dur: 0.05, vol: urgent ? 0.1 : 0.06, attack: 0.002 });
     },
-    // 勝利：大三和弦琶音
     win() {
       [523.25, 659.25, 783.99, 1046.5].forEach((f, k) =>
         tone({ freq: f, type: 'triangle', start: k * 0.09, dur: 0.7, vol: 0.12 }));
     },
-    // 落敗：小調下行
     lose() {
       [440, 349.23, 293.66].forEach((f, k) =>
         tone({ freq: f, start: k * 0.16, dur: 0.6, vol: 0.11 }));
     },
-    // 和局：掛留和弦
     draw() {
       [523.25, 698.46, 783.99].forEach((f, k) =>
-        tone({ freq: f, type: 'sine', start: k * 0.07, dur: 0.6, vol: 0.09 }));
+        tone({ freq: f, start: k * 0.07, dur: 0.6, vol: 0.09 }));
+    },
+    badge() {
+      [1046.5, 1318.5, 1568, 2093].forEach((f, k) =>
+        tone({ freq: f, type: 'triangle', start: 0.5 + k * 0.08, dur: 0.5, vol: 0.07 }));
     },
   };
 })();
 
-
-/* =========================================================
- * §4 戰績與偏好（localStorage）
- * ========================================================= */
 const Store = {
   read(key, fallback) {
     try {
       const raw = localStorage.getItem(key);
       return raw ? { ...fallback, ...JSON.parse(raw) } : { ...fallback };
-    } catch { return { ...fallback }; }
+    } catch {
+      return { ...fallback };
+    }
   },
   write(key, value) {
-    try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* 隱私模式等情況忽略 */ }
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      return;
+    }
   },
 };
+
+const EMPTY_STATS = { win: 0, draw: 0, loss: 0, unbeaten: 0, streak: 0, best: 0, badges: [] };
 
 const Stats = {
-  data: { win: 0, draw: 0, loss: 0, unbeaten: 0 },
-  load() { this.data = Store.read(CONFIG.KEY_STATS, { win: 0, draw: 0, loss: 0, unbeaten: 0 }); },
-  record(result) {
-    this.data[result]++;
-    if (result !== 'win') this.data.unbeaten++;   // 電腦未輸即計入「不敗」
-    Store.write(CONFIG.KEY_STATS, this.data);
+  data: { ...EMPTY_STATS, badges: [] },
+  load() {
+    this.data = Store.read(CONFIG.KEY_STATS, { ...EMPTY_STATS, badges: [] });
+    if (!Array.isArray(this.data.badges)) this.data.badges = [];
+  },
+  record(result, mode) {
+    const d = this.data;
+    d[result]++;
+    if (result !== 'win') d.unbeaten++;
+    let unlocked = null;
+    if (mode === 'classic') {
+      if (result === 'draw') {
+        d.streak++;
+        d.best = Math.max(d.best, d.streak);
+        for (const b of BADGES) {
+          if (d.streak >= b.need && !d.badges.includes(b.id)) {
+            d.badges.push(b.id);
+            unlocked = b;
+          }
+        }
+      } else {
+        d.streak = 0;
+      }
+    }
+    Store.write(CONFIG.KEY_STATS, d);
+    return unlocked;
   },
   reset() {
-    this.data = { win: 0, draw: 0, loss: 0, unbeaten: 0 };
+    this.data = { ...EMPTY_STATS, badges: [] };
     Store.write(CONFIG.KEY_STATS, this.data);
+  },
+  topBadge() {
+    let top = null;
+    for (const b of BADGES) if (this.data.badges.includes(b.id)) top = b;
+    return top;
   },
 };
 
-
-/* =========================================================
- * §5 UI 元件與渲染
- * ========================================================= */
 const $ = id => document.getElementById(id);
 const el = {
-  board: $('board'), boardWrap: $('boardWrap'), winOverlay: $('winOverlay'),
+  board: $('board'), boardWrap: $('boardWrap'), winOverlay: $('winOverlay'), vortexRing: $('vortexRing'),
   status: $('status'), tagX: $('tagX'), tagO: $('tagO'),
+  evalbar: $('evalbar'), evFill: $('evFill'),
+  dash: $('dash'), dEval: $('dEval'), dNodes: $('dNodes'), dPrunes: $('dPrunes'), dTime: $('dTime'), dTimeLabel: $('dTimeLabel'),
   timer: $('timer'), timerFill: $('timerFill'), timerText: $('timerText'),
-  xrayInfo: $('xrayInfo'),
-  modeSwitch: $('modeSwitch'), optBlitz: $('optBlitz'), optXray: $('optXray'), btnSound: $('btnSound'),
+  modeSwitch: $('modeSwitch'), optBlitz: $('optBlitz'), optXray: $('optXray'),
+  btnSound: $('btnSound'), btnTheme: $('btnTheme'), btnRules: $('btnRules'),
   chipMode: $('chipMode'), chipBlitz: $('chipBlitz'), chipXray: $('chipXray'),
-  stWin: $('stWin'), stDraw: $('stDraw'), stLoss: $('stLoss'), stUnbeaten: $('stUnbeaten'),
-  log: $('log'), logMode: $('logMode'),
-  btnRestart: $('btnRestart'), btnReset: $('btnReset'),
-  overlay: $('overlay'), resultIcon: $('resultIcon'), resultTitle: $('resultTitle'),
-  resultDesc: $('resultDesc'), resultStats: $('resultStats'), btnAgain: $('btnAgain'), btnClose: $('btnClose'),
+  badgePill: $('badgePill'), badgeName: $('badgeName'),
+  stWin: $('stWin'), stDraw: $('stDraw'), stDrawLbl: $('stDrawLbl'), stLoss: $('stLoss'), stUnbeaten: $('stUnbeaten'),
+  log: $('log'), logMode: $('logMode'), logHint: $('logHint'),
+  btnPrev: $('btnPrev'), btnNext: $('btnNext'), btnRestart: $('btnRestart'), btnReset: $('btnReset'),
+  overlay: $('overlay'), resultIcon: $('resultIcon'), resultTitle: $('resultTitle'), resultDesc: $('resultDesc'),
+  resultNote: $('resultNote'), resultBadge: $('resultBadge'), unlockName: $('unlockName'), unlockDesc: $('unlockDesc'),
+  resultStats: $('resultStats'), btnAgain: $('btnAgain'), btnReview: $('btnReview'),
+  rules: $('rules'), btnRulesClose: $('btnRulesClose'),
   toast: $('toast'),
+  metaTheme: document.querySelector('meta[name="theme-color"]'),
 };
 const cells = [];
 
@@ -475,7 +450,6 @@ const SVG_X = '<svg class="mark x" viewBox="0 0 100 100"><path d="M29 29 L71 71"
 const SVG_O = '<svg class="mark o" viewBox="0 0 100 100"><circle cx="50" cy="50" r="23" pathLength="100"/></svg>';
 const SVG_GHOST = '<svg viewBox="0 0 100 100"><path d="M29 29 L71 71M71 29 L29 71"/></svg>';
 
-/** 建立 9 個格子 */
 function buildBoard() {
   el.board.innerHTML = '';
   for (let i = 0; i < 9; i++) {
@@ -484,24 +458,42 @@ function buildBoard() {
     c.className = 'cell empty';
     c.dataset.i = i;
     c.setAttribute('role', 'gridcell');
-    c.setAttribute('aria-label', `${coord(i)} 空格`);
-    c.innerHTML = `<span class="cell-ghost">${SVG_GHOST}</span><span class="score"></span><span class="fade-tag">即將消失</span>`;
+    c.innerHTML = `<span class="cell-ghost">${SVG_GHOST}</span><span class="score"></span><span class="cell-tag"></span>`;
     c.addEventListener('click', () => onCellClick(i));
     el.board.appendChild(c);
     cells.push(c);
   }
+  syncCellStates();
 }
 
-function addPiece(i, p) {
+function buildVortexRing() {
+  const a = 17.67, z = 82.33, g1 = 33.83, g2 = 66.17;
+  const arrows = [
+    [g1, a, 0], [g2, a, 0],
+    [z, g1, 90], [z, g2, 90],
+    [g2, z, 180], [g1, z, 180],
+    [a, g2, 270], [a, g1, 270],
+  ];
+  el.vortexRing.innerHTML = arrows.map(([x, y, r]) =>
+    `<g transform="translate(${x} ${y}) rotate(${r})"><path class="chev" d="M-1.1 -2.1 L1.1 0 L-1.1 2.1"/></g>`).join('');
+}
+
+function syncCellStates() {
+  cells.forEach((c, i) => {
+    const v = G.st.b[i];
+    c.classList.toggle('empty', !v);
+    c.setAttribute('aria-label', `${coord(i)} ${v ? (v === 'X' ? '玩家 X' : '電腦 O') : '空格'}`);
+  });
+}
+
+function addPiece(i, p, animate = true) {
   const c = cells[i];
   c.querySelector('.piece')?.remove();
   const piece = document.createElement('div');
-  piece.className = 'piece';
+  piece.className = animate ? 'piece' : 'piece settled';
   piece.innerHTML = p === 'X' ? SVG_X : SVG_O;
   c.appendChild(piece);
-  c.classList.remove('empty');
-  c.setAttribute('aria-label', `${coord(i)} ${p === 'X' ? '玩家 X' : '電腦 O'}`);
-  // 水波紋（兩圈）
+  if (!animate) return;
   for (const extra of ['', ' r2']) {
     const rp = document.createElement('span');
     rp.className = `ripple ${p.toLowerCase()}${extra}`;
@@ -510,47 +502,82 @@ function addPiece(i, p) {
   }
 }
 
-function removePiece(i, animated = true) {
-  const c = cells[i];
-  const piece = c.querySelector('.piece');
-  c.classList.remove('doomed', 'doomed-x', 'doomed-o');
-  c.classList.add('empty');
-  c.setAttribute('aria-label', `${coord(i)} 空格`);
+function removePieceAnimated(i) {
+  const piece = cells[i].querySelector('.piece');
+  cells[i].classList.remove('doomed', 'doomed-x', 'doomed-o');
   if (!piece) return;
-  if (!animated) { piece.remove(); return; }
   piece.classList.add('vanishing');
   piece.addEventListener('animationend', () => piece.remove(), { once: true });
-  setTimeout(() => piece.remove(), 600);           // 保險：動畫事件未觸發時仍移除
+  setTimeout(() => piece.remove(), 600);
 }
 
-/** 動態消失：標記輪到的一方最早的棋子 */
+function clearCellMarks() {
+  cells.forEach(c => {
+    c.classList.remove('doomed', 'doomed-x', 'doomed-o', 'last-move', 'blunder-cell');
+    c.querySelector('.cell-tag').textContent = '';
+  });
+}
+
 function markDoomed() {
   cells.forEach(c => c.classList.remove('doomed', 'doomed-x', 'doomed-o'));
-  if (G.mode !== 'infinity' || G.over) return -1;
-  const q = G.queues[G.turn];
-  if (q.length < CONFIG.MAX_PIECES) return -1;
-  const i = q[0];
-  cells[i].classList.add('doomed', `doomed-${G.turn.toLowerCase()}`);
+  if (G.mode !== 'infinity' || G.over) return;
+  const q = G.st.q[G.st.turn];
+  if (q.length < CONFIG.MAX_PIECES) return;
+  const c = cells[q[0]];
+  c.classList.add('doomed', `doomed-${G.st.turn.toLowerCase()}`);
+  c.querySelector('.cell-tag').textContent = '即將消失';
   Sound.warn();
-  return i;
+}
+
+function spinRing(done) {
+  const pieces = RING.map(i => cells[i].querySelector('.piece'));
+  const rects = RING.map(i => cells[i].getBoundingClientRect());
+  clearXray();
+  cells.forEach(c => c.querySelectorAll('.ripple').forEach(r => r.remove()));
+  Sound.spin();
+  el.boardWrap.classList.add('spinning');
+
+  pieces.forEach((pc, k) => {
+    if (!pc) return;
+    const to = (k + 1) % 8;
+    pc.classList.add('settled');
+    cells[RING[to]].appendChild(pc);
+    pc.style.transition = 'none';
+    pc.style.transform = `translate(${rects[k].left - rects[to].left}px, ${rects[k].top - rects[to].top}px)`;
+  });
+  void el.board.offsetWidth;
+  pieces.forEach(pc => {
+    if (!pc) return;
+    pc.style.transition = `transform ${CONFIG.SPIN_MS}ms cubic-bezier(.45, 0, .2, 1)`;
+    pc.style.transform = '';
+  });
+  syncCellStates();
+
+  setTimeout(() => {
+    pieces.forEach(pc => { if (pc) pc.style.transition = ''; });
+    el.boardWrap.classList.remove('spinning');
+    done();
+  }, CONFIG.SPIN_MS + 40);
 }
 
 function setPlayable() {
-  const ok = !G.over && !G.busy && G.turn === CONFIG.HUMAN;
+  const ok = !G.over && !G.busy && G.st.turn === CONFIG.HUMAN;
   el.board.classList.toggle('playable', ok);
 }
 
 function setStatus(html) { el.status.innerHTML = html; }
 
 function updateTurnUI() {
-  el.tagX.classList.toggle('active', !G.over && G.turn === 'X');
-  el.tagO.classList.toggle('active', !G.over && G.turn === 'O');
+  el.tagX.classList.toggle('active', !G.over && G.st.turn === 'X');
+  el.tagO.classList.toggle('active', !G.over && G.st.turn === 'O');
   setPlayable();
   if (G.over) return;
-  if (G.turn === CONFIG.HUMAN) {
-    const q = G.queues.X;
+  if (G.st.turn === CONFIG.HUMAN) {
+    const q = G.st.q.X;
     if (G.mode === 'infinity' && q.length >= CONFIG.MAX_PIECES) {
       setStatus(`輪到你 · <span class="hint">${coord(q[0])} 將消失</span>`);
+    } else if (G.mode === 'vortex') {
+      setStatus('輪到你 · <span class="hint spin">本回合後外圈旋轉</span>');
     } else {
       setStatus('輪到你落子');
     }
@@ -560,16 +587,12 @@ function updateTurnUI() {
 }
 
 function modeLabel() {
-  return (G.mode === 'classic' ? '經典' : '動態消失') + ' · ' + (G.blitz ? '限時 5s' : '一般');
+  return MODES[G.mode].name + ' · ' + (G.blitz ? '限時 5s' : '一般');
 }
 
 function updateChips() {
-  el.chipMode.innerHTML = G.mode === 'classic'
-    ? '經典不敗<span class="chip-en"> Classic</span>'
-    : '動態消失<span class="chip-en"> Infinity</span>';
+  el.chipMode.textContent = MODES[G.mode].name;
   el.chipBlitz.hidden = !G.blitz;
-  document.body.classList.toggle('blitz-on', G.blitz);
-  document.body.classList.toggle('xray-on', G.xray);
   el.chipXray.hidden = !G.xray;
   el.modeSwitch.dataset.active = G.mode;
   el.modeSwitch.querySelectorAll('.seg').forEach(b => {
@@ -580,6 +603,15 @@ function updateChips() {
   el.optXray.checked = G.xray;
   el.btnSound.classList.toggle('muted', !G.sound);
   el.btnSound.setAttribute('aria-pressed', String(!G.sound));
+  el.boardWrap.classList.toggle('vortex', G.mode === 'vortex');
+  document.body.classList.toggle('blitz-on', G.blitz);
+  el.dTimeLabel.innerHTML = '耗時<span class="dk-extra"> · ' +
+    (MODES[G.mode].exact ? '完整搜尋' : `深度 ${MODES[G.mode].depth}`) + '</span>';
+}
+
+function applyTheme() {
+  document.documentElement.dataset.theme = G.theme;
+  el.metaTheme.setAttribute('content', G.theme === 'dark' ? '#141B26' : '#EAF5FC');
 }
 
 function renderStats(bump) {
@@ -589,36 +621,59 @@ function renderStats(bump) {
     map[k].textContent = d[k];
     if (bump && (k === bump || (k === 'unbeaten' && bump !== 'win'))) {
       map[k].classList.remove('bump');
-      void map[k].offsetWidth;                    // 重新觸發動畫
+      void map[k].offsetWidth;
       map[k].classList.add('bump');
     }
+  }
+  el.stDrawLbl.textContent = d.streak > 0 ? `平 · 連平 ${d.streak}` : '平';
+  el.stDrawLbl.classList.toggle('streak', d.streak > 0);
+  renderBadge();
+}
+
+function renderBadge() {
+  const b = Stats.topBadge();
+  el.badgePill.hidden = !b;
+  if (b) {
+    el.badgeName.textContent = b.name;
+    el.badgePill.title = `${b.name}：${b.desc}`;
   }
 }
 
 function renderLog() {
+  const reviewable = G.over && G.history.length > 0;
+  el.log.classList.toggle('reviewable', reviewable);
+  el.logHint.textContent = reviewable ? '點選任一手覆盤' : '結束後可點選覆盤';
   if (!G.history.length) {
     el.log.innerHTML = '<li class="empty">尚未落子 · 你是先手 X</li>';
     return;
   }
-  el.log.innerHTML = G.history.map(h => {
-    const rm = h.removed >= 0 ? `<span class="rm">−${coord(h.removed)}</span>` : '';
+  const cur = G.replay;
+  el.log.innerHTML = G.history.map((h, idx) => {
+    const k = idx + 1;
+    const parts = [];
+    if (h.removed >= 0) parts.push(`<span class="rm">−${coord(h.removed)}</span>`);
+    if (h.rotated) parts.push('<span class="rm spin">旋轉</span>');
+    if (h.tag === 'blunder') parts.push('<span class="tag blunder">致命失誤</span>');
+    if (h.tag === 'missed') parts.push('<span class="tag missed">錯失勝機</span>');
     const t = h.spent != null ? `<span class="t">${h.spent.toFixed(1)}s</span>` : '';
-    return `<li><span class="n">${h.n}.</span><span class="who ${h.p.toLowerCase()}">${h.p}</span>` +
-           `<span class="pos">${coord(h.i)}</span>${rm}${t}</li>`;
+    const cls = [cur === k ? 'current' : '', h.tag === 'blunder' ? 'blunder-row' : ''].join(' ').trim();
+    return `<li data-k="${k}" class="${cls}"><span class="n">${k}.</span>` +
+      `<span class="who ${h.p.toLowerCase()}">${h.p}</span><span class="pos">${coord(h.i)}</span>${parts.join('')}${t}</li>`;
   }).join('');
-  const last = el.log.lastElementChild;
-  if (last) {
-    el.log.scrollTop = el.log.scrollHeight;
-    el.log.scrollLeft = el.log.scrollWidth;
+  const target = cur != null ? el.log.querySelector(`li[data-k="${cur}"]`) : el.log.lastElementChild;
+  if (target) {
+    const lr = el.log.getBoundingClientRect();
+    const tr = target.getBoundingClientRect();
+    el.log.scrollTop += tr.top - lr.top - lr.height / 2 + tr.height / 2;
+    el.log.scrollLeft += tr.left - lr.left - lr.width / 2 + tr.width / 2;
   }
 }
 
-/* --- X-Ray：在空格上顯示 Minimax 分數 --- */
 function scoreTag(s, win) {
   const plies = win - Math.abs(s);
   if (s >= win - 60) return { cls: 'good', label: `必勝·${plies}手` };
   if (s <= -(win - 60)) return { cls: 'bad', label: `必敗·${plies}手` };
-  if (s === 0 && G.mode === 'classic') return { cls: '', label: '和局' };
+  if (s === 0 && MODES[G.mode].exact) return { cls: '', label: '和局' };
   if (s > 0) return { cls: 'good', label: '優勢' };
   if (s < 0) return { cls: 'bad', label: '劣勢' };
   return { cls: '', label: '均勢' };
@@ -634,22 +689,14 @@ function showXray(res) {
     span.className = 'score show ' + tag.cls + (i === res.move ? ' best' : '');
     span.innerHTML = `${s > 0 ? '+' : ''}${s}<small>${tag.label}</small>`;
   }
-  const bestS = res.scores[res.move];
-  el.xrayInfo.hidden = false;
-  el.xrayInfo.innerHTML =
-    `<b>AI 評估</b> 最佳 ${coord(res.move)}（${bestS > 0 ? '+' : ''}${bestS}）· ` +
-    `${res.nodes.toLocaleString()} 節點 · ${res.ms.toFixed(1)} ms · ` +
-    (res.kind === 'classic' ? '完整搜尋' : `限深 ${res.depth}`) + ' · α-β' +
-    '<span class="xr-note">分數為電腦 O 視角：正分對電腦有利、負分對玩家有利</span>';
 }
 
-/** AI 落子後：被選中的格子分數縮到角落，其餘標為舊評估 */
 function settleXray(move) {
   cells.forEach((c, i) => {
     const s = c.querySelector('.score');
     if (!s.classList.contains('show')) return;
     if (i === move) s.classList.add('chosen');
-    else if (G.board[i]) s.className = 'score';  // 已被占據（例如舊棋子）
+    else if (G.st.b[i]) s.className = 'score';
     else s.classList.add('stale');
   });
 }
@@ -662,30 +709,86 @@ function clearXray() {
   });
 }
 
-/* --- 勝利連線 --- */
-function drawWinLine(line, p, instant = false) {
-  const wrap = el.boardWrap.getBoundingClientRect();
-  const a = cells[line[0]].getBoundingClientRect();
-  const b = cells[line[2]].getBoundingClientRect();
-  const ax = a.left + a.width / 2 - wrap.left, ay = a.top + a.height / 2 - wrap.top;
-  const bx = b.left + b.width / 2 - wrap.left, by = b.top + b.height / 2 - wrap.top;
-  // 兩端各延伸一點，讓線條超出棋子
-  const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy) || 1;
-  const ext = a.width * 0.3;
-  const x1 = ax - dx / len * ext, y1 = ay - dy / len * ext;
-  const x2 = bx + dx / len * ext, y2 = by + dy / len * ext;
-  const color = p === 'X' ? 'var(--x)' : 'var(--o)';
-  const w = Math.max(6, wrap.width * 0.024);
-
-  el.winOverlay.setAttribute('viewBox', `0 0 ${wrap.width} ${wrap.height}`);
-  el.winOverlay.classList.toggle('instant', instant);
-  const d = `M${x1.toFixed(1)} ${y1.toFixed(1)} L${x2.toFixed(1)} ${y2.toFixed(1)}`;
-  el.winOverlay.innerHTML =
-    `<path class="glow" d="${d}" pathLength="100" stroke="${color}" stroke-width="${w * 2.6}"/>` +
-    `<path d="${d}" pathLength="100" stroke="${color}" stroke-width="${w}"/>`;
+function evalInfo(snap) {
+  const W = MODES[G.mode].win;
+  if (snap.result === 'X') return { share: 1, label: '你獲勝', cls: 'you' };
+  if (snap.result === 'O') return { share: 0, label: '電腦獲勝', cls: 'ai' };
+  if (snap.result === 'draw') return { share: 0.5, label: '和局', cls: '' };
+  const v = snap.value;
+  if (v >= W - 60) return { share: 0.04, label: `電腦必勝 · ${W - v} 手內`, cls: 'ai' };
+  if (v <= -(W - 60)) return { share: 0.96, label: `你有必勝 · ${W + v} 手內`, cls: 'you' };
+  const share = 0.5 - 0.44 * Math.tanh(v / 260);
+  if (v === 0 && MODES[G.mode].exact) return { share, label: '均勢 · 可和', cls: '' };
+  if (Math.abs(v) < 15) return { share, label: '均勢', cls: '' };
+  const adv = (Math.abs(v) / 100).toFixed(1);
+  return v > 0
+    ? { share, label: `電腦優勢 +${adv}`, cls: 'ai' }
+    : { share, label: `你較優 +${adv}`, cls: 'you' };
 }
 
-/* --- Toast --- */
+let lastShare = 0.5;
+function setEval(snap) {
+  if (!snap || (snap.value == null && !snap.result)) return;
+  const info = evalInfo(snap);
+  el.evFill.style.width = `${(info.share * 100).toFixed(1)}%`;
+  el.dEval.textContent = info.label;
+  el.dEval.className = info.cls;
+  if (Math.abs(info.share - lastShare) > 0.3) {
+    el.evalbar.classList.remove('shift');
+    void el.evalbar.offsetWidth;
+    el.evalbar.classList.add('shift');
+  }
+  lastShare = info.share;
+}
+
+function setEvalText(share, label, cls) {
+  el.evFill.style.width = `${share * 100}%`;
+  el.dEval.textContent = label;
+  el.dEval.className = cls;
+  lastShare = share;
+}
+
+function setDash(ai) {
+  if (!ai) {
+    el.dNodes.textContent = '—';
+    el.dPrunes.textContent = '—';
+    el.dTime.textContent = '—';
+    return;
+  }
+  el.dNodes.textContent = ai.nodes.toLocaleString();
+  el.dPrunes.textContent = ai.prunes.toLocaleString();
+  el.dTime.innerHTML = `${ai.ms.toFixed(1)}<small>ms</small>`;
+  el.dash.classList.remove('tick');
+  void el.dash.offsetWidth;
+  el.dash.classList.add('tick');
+}
+
+function drawWinLines(lines, instant = false) {
+  const wrap = el.boardWrap.getBoundingClientRect();
+  const w = Math.max(6, wrap.width * 0.024);
+  el.winOverlay.setAttribute('viewBox', `0 0 ${wrap.width} ${wrap.height}`);
+  el.winOverlay.classList.toggle('instant', instant);
+  el.winOverlay.innerHTML = lines.map(({ player, line }) => {
+    const a = cells[line[0]].getBoundingClientRect();
+    const b = cells[line[2]].getBoundingClientRect();
+    const ax = a.left + a.width / 2 - wrap.left, ay = a.top + a.height / 2 - wrap.top;
+    const bx = b.left + b.width / 2 - wrap.left, by = b.top + b.height / 2 - wrap.top;
+    const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy) || 1;
+    const ext = a.width * 0.3;
+    const d = `M${(ax - dx / len * ext).toFixed(1)} ${(ay - dy / len * ext).toFixed(1)} ` +
+              `L${(bx + dx / len * ext).toFixed(1)} ${(by + dy / len * ext).toFixed(1)}`;
+    const color = player === 'X' ? 'var(--x)' : 'var(--o)';
+    return `<path class="glow" d="${d}" pathLength="100" stroke="${color}" stroke-width="${w * 2.6}"/>` +
+           `<path d="${d}" pathLength="100" stroke="${color}" stroke-width="${w}"/>`;
+  }).join('');
+}
+
+function markWinPieces(lines) {
+  for (const { line } of lines) {
+    line.forEach(k => cells[k].querySelector('.piece')?.classList.add('win-piece'));
+  }
+}
+
 let toastTimer = 0;
 function toast(msg) {
   el.toast.textContent = msg;
@@ -694,7 +797,6 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.toast.classList.remove('show'), 1800);
 }
 
-/* --- 結果浮層 --- */
 const ICONS = {
   win: '<svg viewBox="0 0 60 60"><path pathLength="100" d="M30 8l6.5 13.5 14.5 2-10.5 10 2.6 14.5L30 41l-13.1 7 2.6-14.5-10.5-10 14.5-2z"/></svg>',
   loss: '<svg viewBox="0 0 60 60"><circle pathLength="100" cx="30" cy="30" r="17"/></svg>',
@@ -702,153 +804,266 @@ const ICONS = {
   timeout: '<svg viewBox="0 0 60 60"><circle pathLength="100" cx="30" cy="32" r="19"/><path pathLength="100" d="M30 21v12l7 5M24 8h12"/></svg>',
 };
 
-function showResult(result, reason) {
+function showResult(result, reason, unlocked) {
   const card = el.overlay.querySelector('.result-card');
   card.className = `result-card ${result}`;
-  let title, desc, icon = ICONS[result];
+  let title;
+  let desc;
+  let icon = ICONS[result];
+
   if (result === 'win') {
     title = '你贏了！';
-    desc = G.mode === 'classic'
-      ? '你突破了經典不敗 AI？這理論上不應該發生。'
-      : '漂亮！你在動態消失模式中成功讀穿了電腦。';
+    desc = reason === 'spin'
+      ? '漩渦把你的棋子轉成一線，精彩的逆轉！'
+      : G.mode === 'infinity'
+        ? '漂亮！你在動態消失模式中讀穿了電腦。'
+        : '你突破了完整搜尋的 AI？這理論上不應該發生。';
   } else if (result === 'loss') {
     if (reason === 'timeout') {
-      title = '時間到！'; icon = ICONS.timeout;
+      title = '時間到！';
+      icon = ICONS.timeout;
       desc = '超過 5 秒未落子，依規則判定電腦獲勝。';
     } else {
       title = '電腦獲勝';
-      desc = G.mode === 'classic'
-        ? '一步失誤就被 Minimax 抓住了，再試一次？'
-        : '棋子消失的節奏被電腦算準了，再來一局！';
+      desc = reason === 'spin'
+        ? '旋轉之後，電腦的棋子剛好連成一線。'
+        : '一步失誤就被 Minimax 抓住了，看看是哪一手吧。';
     }
   } else {
     title = '平手';
     desc = reason === 'cap'
       ? `雙方纏鬥達 ${CONFIG.INF_MAX_MOVES} 手上限，判定和局。`
-      : '完美防守！這是對上不敗 AI 的最佳結果。';
+      : reason === 'double'
+        ? '旋轉後雙方同時連線，判定和局！'
+        : '完美防守！這是對上 Minimax 的最佳結果。';
   }
+
   el.resultIcon.innerHTML = icon;
   el.resultTitle.textContent = title;
   el.resultDesc.textContent = desc;
+
+  const note = mistakeNote(result, reason);
+  el.resultNote.hidden = !note;
+  if (note) {
+    el.resultNote.className = `result-note ${note.cls}`;
+    el.resultNote.innerHTML = note.html;
+  }
+
+  el.resultBadge.hidden = !unlocked;
+  if (unlocked) {
+    el.unlockName.textContent = `解鎖徽章：${unlocked.name}`;
+    el.unlockDesc.textContent = unlocked.desc;
+    Sound.badge();
+  }
+
   const d = Stats.data;
   el.resultStats.innerHTML =
     `<div><b>${d.win}</b>勝</div><div><b>${d.draw}</b>平</div>` +
     `<div><b>${d.loss}</b>負</div><div><b>${d.unbeaten}</b>電腦不敗</div>`;
-  el.overlay.classList.remove('closing');
-  el.overlay.hidden = false;
+  el.btnReview.textContent = G.blunderPly > 0 ? '查看致命失誤' : '覆盤檢討';
+  openOverlay(el.overlay);
   el.btnAgain.focus({ preventScroll: true });
 }
 
-function hideOverlay(instant = false) {
-  if (el.overlay.hidden) return;
-  if (instant) { el.overlay.hidden = true; return; }
-  el.overlay.classList.add('closing');
-  setTimeout(() => { el.overlay.hidden = true; el.overlay.classList.remove('closing'); }, 220);
+function mistakeNote(result, reason) {
+  const blunders = G.history.filter(h => h.tag === 'blunder');
+  const missed = G.history.filter(h => h.tag === 'missed');
+  if (G.blunderPly > 0) {
+    const h = G.history[G.blunderPly - 1];
+    const tail = MODES[G.mode].exact
+      ? '這之前你還能守和，這一步之後電腦已鎖定勝局。'
+      : '這一步之後，電腦在搜尋深度內找到了必勝路線。';
+    const extra = blunders.length > 1 ? `（全場共 ${blunders.length} 次致命失誤）` : '';
+    return { cls: 'bad', html: `<b>致命失誤：第 ${G.blunderPly} 手 ${coord(h.i)}</b><br>${tail}${extra}` };
+  }
+  if (missed.length) {
+    const h = missed[0];
+    return { cls: '', html: `<b>錯失勝機：第 ${G.history.indexOf(h) + 1} 手 ${coord(h.i)}</b><br>當時你其實握有必勝路線。` };
+  }
+  if (reason === 'timeout') return { cls: '', html: '<b>沒有棋步失誤</b><br>這局是輸在時間，不是輸在棋力。' };
+  if (result === 'draw' && G.mode === 'classic') {
+    const s = Stats.data.streak;
+    const next = BADGES.find(b => !Stats.data.badges.includes(b.id));
+    const goal = next ? `　距離「${next.name}」：${Math.min(s, next.need)} / ${next.need}` : '';
+    return { cls: 'good', html: `<b>全場零失誤</b><br>經典模式連續逼平 ${s} 場。${goal}` };
+  }
+  if (result === 'draw') return { cls: 'good', html: '<b>全場零失誤</b><br>每一步都守住了，電腦找不到破口。' };
+  if (result === 'loss') return { cls: '', html: '<b>未偵測到單一致命失誤</b><br>電腦是在你的搜尋視野外慢慢布局的。' };
+  return null;
 }
 
+function openOverlay(node) {
+  node.classList.remove('closing');
+  node.hidden = false;
+}
 
-/* =========================================================
- * §6 遊戲流程控制
- * ========================================================= */
-const prefs = Store.read(CONFIG.KEY_PREFS, { mode: 'classic', blitz: false, xray: false, sound: true });
+function closeOverlay(node, instant = false) {
+  if (node.hidden) return;
+  if (instant) {
+    node.hidden = true;
+    return;
+  }
+  node.classList.add('closing');
+  setTimeout(() => {
+    node.hidden = true;
+    node.classList.remove('closing');
+  }, 220);
+}
+
+const prefs = Store.read(CONFIG.KEY_PREFS, { mode: 'classic', blitz: false, xray: false, sound: true, theme: 'light' });
 
 const G = {
-  mode: prefs.mode === 'infinity' ? 'infinity' : 'classic',
+  mode: MODES[prefs.mode] ? prefs.mode : 'classic',
   blitz: !!prefs.blitz,
   xray: !!prefs.xray,
   sound: prefs.sound !== false,
-  board: Array(9).fill(null),
-  queues: { X: [], O: [] },       // 動態消失模式的 FIFO 佇列
-  turn: CONFIG.HUMAN,
+  theme: prefs.theme === 'dark' ? 'dark' : 'light',
+  st: Engine.initial(),
   over: false,
-  busy: false,                    // 電腦思考中
+  busy: false,
   history: [],
-  winLine: null,
-  id: 0,                          // 局號：用來作廢舊局的 setTimeout
+  snaps: [],
+  winLines: [],
+  replay: null,
+  blunderPly: -1,
+  id: 0,
   turnStart: 0,
 };
 
+const initialValues = {};
+
 function savePrefs() {
-  Store.write(CONFIG.KEY_PREFS, { mode: G.mode, blitz: G.blitz, xray: G.xray, sound: G.sound });
+  Store.write(CONFIG.KEY_PREFS, { mode: G.mode, blitz: G.blitz, xray: G.xray, sound: G.sound, theme: G.theme });
 }
 
 function newGame() {
   G.id++;
   stopTimer();
-  hideOverlay(true);
-  G.board.fill(null);
-  G.queues = { X: [], O: [] };
-  G.turn = CONFIG.HUMAN;
+  closeOverlay(el.overlay, true);
+  G.st = Engine.initial();
   G.over = false;
   G.busy = false;
   G.history = [];
-  G.winLine = null;
+  G.snaps = [{ st: G.st, result: null, value: initialValues[G.mode] ?? null, movePos: -1 }];
+  G.winLines = [];
+  G.replay = null;
+  G.blunderPly = -1;
 
-  cells.forEach((c, i) => {
+  cells.forEach(c => {
     c.querySelectorAll('.piece, .ripple').forEach(n => n.remove());
-    c.className = 'cell empty';
-    c.setAttribute('aria-label', `${coord(i)} 空格`);
   });
+  clearCellMarks();
+  syncCellStates();
   clearXray();
-  el.xrayInfo.hidden = !G.xray;
-  if (G.xray) el.xrayInfo.innerHTML = '<b>X-Ray 已開啟</b> 電腦評估時於空格標示 Minimax 分數';
   el.board.classList.remove('finished', 'thinking');
   el.winOverlay.innerHTML = '';
+  setDash(null);
+  setEvalText(0.5, '均勢', '');
   updateChips();
+  updateReplayButtons();
   renderLog();
+  scheduleEval(0);
   beginTurn();
 }
 
 function beginTurn() {
   markDoomed();
   updateTurnUI();
-  if (G.turn === CONFIG.AI) aiMove();
+  if (G.st.turn === CONFIG.AI) aiMove();
   else startTimer();
 }
 
-/** 執行一步（玩家或電腦共用） */
-function commitMove(i, p) {
-  let removed = -1;
-  // 動態消失：已滿 3 顆 → 先移除最早那顆
-  if (G.mode === 'infinity' && G.queues[p].length >= CONFIG.MAX_PIECES) {
-    removed = G.queues[p].shift();
-    G.board[removed] = null;
-    removePiece(removed, true);
+function ensureValue(k) {
+  const snap = G.snaps[k];
+  if (!snap || snap.value != null) return;
+  const W = MODES[G.mode].win;
+  if (snap.result === 'O') snap.value = W;
+  else if (snap.result === 'X') snap.value = -W;
+  else if (snap.result === 'draw') snap.value = 0;
+  else snap.value = Engine.evaluate(G.mode, snap.st);
+  if (k === 0) initialValues[G.mode] = snap.value;
+}
+
+function scheduleEval(k) {
+  const id = G.id;
+  requestAnimationFrame(() => setTimeout(() => {
+    if (id !== G.id || !G.snaps[k]) return;
+    ensureValue(k);
+    if (G.replay == null && k === G.snaps.length - 1) setEval(G.snaps[k]);
+  }, 0));
+}
+
+function commitMove(i, p, ai = null) {
+  const r = Engine.step(G.mode, G.st, i, p);
+  const spent = (p === CONFIG.HUMAN && G.blitz) ? (performance.now() - G.turnStart) / 1000 : null;
+
+  if (r.removed >= 0) {
+    removePieceAnimated(r.removed);
     Sound.vanish();
   }
-  G.board[i] = p;
-  G.queues[p].push(i);
-  addPiece(i, p);
+  addPiece(i, p, true);
   Sound.place(p);
+  if (p === CONFIG.HUMAN) clearXray();
 
-  const spent = (p === CONFIG.HUMAN && G.blitz) ? (performance.now() - G.turnStart) / 1000 : null;
-  G.history.push({ n: G.history.length + 1, p, i, removed, spent });
+  G.st = r.st;
+  if (!r.rotated) syncCellStates();
+  else cells[i].classList.remove('empty');
+
+  const capDraw = !r.result && G.mode === 'infinity' && G.history.length + 1 >= CONFIG.INF_MAX_MOVES;
+  const result = r.result || (capDraw ? 'draw' : null);
+  let reason = capDraw ? 'cap' : null;
+  if (r.rotated && r.result) reason = r.result === 'draw' ? 'double' : 'spin';
+
+  G.history.push({ p, i, removed: r.removed, rotated: r.rotated, spent, tag: null, ai });
+  G.snaps.push({
+    st: r.st,
+    result,
+    value: null,
+    movePos: r.rotated ? ringNext(i) : i,
+  });
   renderLog();
 
-  const w = findWin(G.board);
-  if (w) return endGame(w.player === CONFIG.HUMAN ? 'win' : 'loss', w);
-  if (G.mode === 'classic' && G.board.every(Boolean)) return endGame('draw', null);
-  if (G.mode === 'infinity' && G.history.length >= CONFIG.INF_MAX_MOVES) return endGame('draw', null, 'cap');
+  const id = G.id;
+  const finish = () => {
+    if (id !== G.id) return;
+    if (result) {
+      endGame(result === 'draw' ? 'draw' : result === CONFIG.HUMAN ? 'win' : 'loss', r.lines, reason);
+      return;
+    }
+    scheduleEval(G.snaps.length - 1);
+    beginTurn();
+  };
 
-  G.turn = other(p);
-  beginTurn();
+  if (r.rotated) {
+    G.busy = true;
+    setPlayable();
+    setStatus('<span class="hint spin">漩渦旋轉中…</span>');
+    setTimeout(() => {
+      if (id !== G.id) return;
+      spinRing(() => {
+        if (id !== G.id) return;
+        G.busy = false;
+        finish();
+      });
+    }, CONFIG.SPIN_DELAY);
+  } else {
+    finish();
+  }
 }
 
 function onCellClick(i) {
   Sound.unlock();
-  if (G.over || G.busy || G.turn !== CONFIG.HUMAN) return;
-  if (G.board[i]) {
+  if (G.over || G.busy || G.st.turn !== CONFIG.HUMAN) return;
+  if (G.st.b[i]) {
     cells[i].classList.remove('shake');
     void cells[i].offsetWidth;
     cells[i].classList.add('shake');
     return;
   }
   stopTimer();
-  if (G.xray) { clearXray(); }
   commitMove(i, CONFIG.HUMAN);
 }
 
-/** 電腦回合：先顯示思考，再計算，湊滿 300–450ms 自然延遲後落子 */
 function aiMove() {
   G.busy = true;
   setPlayable();
@@ -858,53 +1073,152 @@ function aiMove() {
   const delay = randInt(CONFIG.AI_DELAY_MIN, CONFIG.AI_DELAY_MAX);
   const t0 = performance.now();
 
-  setTimeout(() => {                             // 讓「思考中」先渲染出來
+  setTimeout(() => {
     if (id !== G.id) return;
-    const res = G.mode === 'classic'
-      ? ClassicAI.analyze(G.board)
-      : InfinityAI.analyze(G.board, G.queues);
-    G.lastAnalysis = res;
+    const res = Engine.analyze(G.mode, G.st);
     if (G.xray) showXray(res);
+    setDash(res);
 
-    const wait = Math.max(0, delay - (performance.now() - t0));
     setTimeout(() => {
       if (id !== G.id) return;
       G.busy = false;
       el.board.classList.remove('thinking');
-      commitMove(res.move, CONFIG.AI);
-      if (G.xray) settleXray(res.move);
-    }, wait);
+      commitMove(res.move, CONFIG.AI, { nodes: res.nodes, prunes: res.prunes, ms: res.ms });
+      if (G.xray && G.mode !== 'vortex') settleXray(res.move);
+    }, Math.max(0, delay - (performance.now() - t0)));
   }, 24);
 }
 
-function endGame(result, win, reason) {
+function analyzeMistakes() {
+  G.snaps.forEach((_, k) => ensureValue(k));
+  const W = MODES[G.mode].win;
+  const exact = MODES[G.mode].exact;
+  const lossX = v => (exact ? v > 0 : v >= W - 60);
+  const winX = v => (exact ? v < 0 : v <= -(W - 60));
+  G.blunderPly = -1;
+  G.history.forEach((h, idx) => {
+    h.tag = null;
+    if (h.p !== CONFIG.HUMAN) return;
+    const before = G.snaps[idx].value;
+    const after = G.snaps[idx + 1].value;
+    if (!lossX(before) && lossX(after)) {
+      h.tag = 'blunder';
+      if (G.blunderPly < 0) G.blunderPly = idx + 1;
+    } else if (winX(before) && !winX(after)) {
+      h.tag = 'missed';
+    }
+  });
+}
+
+function endGame(result, lines, reason) {
   G.over = true;
   G.busy = false;
   stopTimer();
   setTimerIdle();
-  markDoomed();                                  // 清除預警
+  markDoomed();
   el.board.classList.remove('thinking');
   el.board.classList.add('finished');
-  Stats.record(result);
+
+  const unlocked = Stats.record(result, G.mode);
   renderStats(result);
   updateTurnUI();
 
-  if (win) {
-    G.winLine = win;
-    win.line.forEach(k => cells[k].querySelector('.piece')?.classList.add('win-piece'));
-    drawWinLine(win.line, win.player);
+  G.winLines = lines || [];
+  if (G.winLines.length) {
+    markWinPieces(G.winLines);
+    drawWinLines(G.winLines);
   }
-  if (result === 'win') { Sound.win(); setStatus('你贏了！'); }
-  else if (result === 'loss') {
+
+  if (result === 'win') {
+    Sound.win();
+    setStatus('你贏了！');
+  } else if (result === 'loss') {
     Sound.lose();
     setStatus(reason === 'timeout' ? '時間到 · 電腦獲勝' : '電腦獲勝');
-  } else { Sound.draw(); setStatus('平手'); }
+  } else {
+    Sound.draw();
+    setStatus(reason === 'double' ? '雙方同時連線 · 平手' : '平手');
+  }
+
+  analyzeMistakes();
+  if (reason === 'timeout') setEvalText(0, '超時判負', 'ai');
+  else setEval(G.snaps[G.snaps.length - 1]);
+  renderLog();
+  updateReplayButtons();
 
   const id = G.id;
-  setTimeout(() => { if (id === G.id && G.over) showResult(result, reason); }, win ? 950 : 500);
+  setTimeout(() => {
+    if (id === G.id && G.over) showResult(result, reason, unlocked);
+  }, G.winLines.length ? 950 : 500);
 }
 
-/* --- 極速限時：每步 5 秒，requestAnimationFrame 平滑倒數 --- */
+function updateReplayButtons() {
+  const N = G.snaps.length - 1;
+  const cur = G.replay ?? N;
+  el.btnPrev.disabled = !G.over || cur <= 0;
+  el.btnNext.disabled = !G.over || cur >= N;
+}
+
+function renderSnapshot(k) {
+  const N = G.snaps.length - 1;
+  const snap = G.snaps[k];
+  clearXray();
+  clearCellMarks();
+  el.winOverlay.innerHTML = '';
+  cells.forEach((c, i) => {
+    c.querySelectorAll('.piece, .ripple').forEach(n => n.remove());
+    const v = snap.st.b[i];
+    if (v) addPiece(i, v, false);
+    c.classList.toggle('empty', !v);
+  });
+  el.board.classList.toggle('finished', k === N);
+  if (k === N && G.winLines.length) {
+    markWinPieces(G.winLines);
+    drawWinLines(G.winLines, true);
+  }
+  if (k > 0 && snap.movePos >= 0) {
+    const h = G.history[k - 1];
+    const c = cells[snap.movePos];
+    if (h.tag === 'blunder') {
+      c.classList.add('blunder-cell');
+      c.querySelector('.cell-tag').textContent = '致命失誤';
+    } else {
+      c.classList.add('last-move');
+    }
+  }
+}
+
+function enterReplay(k) {
+  if (!G.over || !G.history.length) return;
+  const N = G.snaps.length - 1;
+  k = clamp(k, 0, N);
+  G.replay = k;
+  renderSnapshot(k);
+  renderLog();
+  updateReplayButtons();
+  const snap = G.snaps[k];
+  ensureValue(k);
+  setEval(snap);
+  const h = G.history[k - 1];
+  setDash(h && h.ai);
+  if (k === N) {
+    setStatus(`終局 · 共 ${N} 手 · <span class="hint spin">← → 覆盤</span>`);
+  } else if (k === 0) {
+    setStatus(`覆盤 · 開局 · 0 / ${N}`);
+  } else {
+    const tag = h.tag === 'blunder'
+      ? ' · <span class="hint bad">致命失誤</span>'
+      : h.tag === 'missed' ? ' · <span class="hint">錯失勝機</span>' : '';
+    setStatus(`覆盤 · 第 ${k} / ${N} 手${tag}`);
+  }
+}
+
+function stepReplay(d) {
+  if (!G.over) return;
+  const N = G.snaps.length - 1;
+  enterReplay((G.replay ?? N) + d);
+}
+
 let timerRAF = 0;
 function startTimer() {
   G.turnStart = performance.now();
@@ -916,27 +1230,30 @@ function startTimer() {
   let lastSec = Math.ceil(CONFIG.BLITZ_MS / 1000) + 1;
 
   const loop = () => {
-    if (id !== G.id || G.over || G.busy || G.turn !== CONFIG.HUMAN || !G.blitz) return;
+    if (id !== G.id || G.over || G.busy || G.st.turn !== CONFIG.HUMAN || !G.blitz) return;
     const left = CONFIG.BLITZ_MS - (performance.now() - G.turnStart);
-    const ratio = Math.max(0, left / CONFIG.BLITZ_MS);
-    el.timerFill.style.transform = `scaleX(${ratio})`;
+    el.timerFill.style.transform = `scaleX(${Math.max(0, left / CONFIG.BLITZ_MS)})`;
     el.timerText.textContent = `${Math.max(0, left / 1000).toFixed(1)}s`;
     el.timer.classList.toggle('urgent', left < 2000);
-
     const sec = Math.ceil(left / 1000);
-    if (sec < lastSec && sec > 0) {               // 每過一秒滴答一次
+    if (sec < lastSec && sec > 0) {
       lastSec = sec;
       if (sec <= 3) Sound.tick(sec <= 2);
     }
-    if (left <= 0) { onTimeout(); return; }
+    if (left <= 0) {
+      onTimeout();
+      return;
+    }
     timerRAF = requestAnimationFrame(loop);
   };
   timerRAF = requestAnimationFrame(loop);
 }
+
 function stopTimer() {
   if (timerRAF) cancelAnimationFrame(timerRAF);
   timerRAF = 0;
 }
+
 function setTimerIdle() {
   el.timer.classList.toggle('show', G.blitz);
   el.timer.classList.add('idle');
@@ -944,6 +1261,7 @@ function setTimerIdle() {
   el.timerFill.style.transform = 'scaleX(1)';
   el.timerText.textContent = `${(CONFIG.BLITZ_MS / 1000).toFixed(1)}s`;
 }
+
 function onTimeout() {
   stopTimer();
   el.timerFill.style.transform = 'scaleX(0)';
@@ -951,63 +1269,95 @@ function onTimeout() {
   endGame('loss', null, 'timeout');
 }
 
-
-/* =========================================================
- * §7 事件綁定與初始化
- * ========================================================= */
 function setMode(mode) {
-  if (mode === G.mode) return;
+  if (mode === G.mode || !MODES[mode]) return;
   G.mode = mode;
   savePrefs();
   newGame();
-  toast(mode === 'classic' ? '已切換：經典不敗模式' : '已切換：動態消失模式（每方最多 3 顆）');
+  const msg = {
+    classic: '已切換：經典不敗模式',
+    infinity: '已切換：動態消失模式（每方最多 3 顆）',
+    vortex: '已切換：漩渦旋轉模式（每回合外圈旋轉）',
+  };
+  toast(msg[mode]);
+}
+
+function setBlitz(on) {
+  G.blitz = on;
+  savePrefs();
+  updateChips();
+  if (on) {
+    if (!G.over && !G.busy && G.st.turn === CONFIG.HUMAN) startTimer();
+    else setTimerIdle();
+  } else {
+    stopTimer();
+    el.timer.classList.remove('show');
+  }
+  toast(on ? '極速限時開啟：每步 5 秒' : '極速限時關閉');
+}
+
+function setXray(on) {
+  G.xray = on;
+  savePrefs();
+  updateChips();
+  if (!on) clearXray();
+  toast(on ? 'AI 透視開啟：電腦思考時顯示各格分數' : 'AI 透視關閉');
+}
+
+function toggleSound() {
+  G.sound = !G.sound;
+  Sound.setEnabled(G.sound, true);
+  savePrefs();
+  updateChips();
+  toast(G.sound ? '音效已開啟' : '已靜音');
+}
+
+function toggleTheme() {
+  G.theme = G.theme === 'dark' ? 'light' : 'dark';
+  applyTheme();
+  savePrefs();
+  toast(G.theme === 'dark' ? '深霧藍夜間模式' : '寶寶藍日間模式');
+}
+
+function openRules() {
+  openOverlay(el.rules);
+  el.btnRulesClose.focus({ preventScroll: true });
 }
 
 function bindEvents() {
   el.modeSwitch.querySelectorAll('.seg').forEach(b =>
-    b.addEventListener('click', () => { Sound.unlock(); setMode(b.dataset.mode); }));
+    b.addEventListener('click', () => {
+      Sound.unlock();
+      setMode(b.dataset.mode);
+    }));
+  el.optBlitz.addEventListener('change', () => setBlitz(el.optBlitz.checked));
+  el.optXray.addEventListener('change', () => setXray(el.optXray.checked));
+  el.btnSound.addEventListener('click', toggleSound);
+  el.btnTheme.addEventListener('click', toggleTheme);
+  el.btnRules.addEventListener('click', openRules);
+  el.btnRulesClose.addEventListener('click', () => closeOverlay(el.rules));
+  el.rules.addEventListener('click', e => { if (e.target === el.rules) closeOverlay(el.rules); });
+  el.badgePill.addEventListener('click', () => {
+    const b = Stats.topBadge();
+    if (b) toast(`${b.name}｜${b.desc}`);
+  });
 
-  // 限時開關：不重開局，直接套用到目前回合
-  el.optBlitz.addEventListener('change', () => {
-    G.blitz = el.optBlitz.checked;
-    savePrefs();
-    updateChips();
-    if (G.blitz) {
-      if (!G.over && !G.busy && G.turn === CONFIG.HUMAN) startTimer();
-      else setTimerIdle();
-      toast('極速限時開啟：每步 5 秒');
-    } else {
-      stopTimer();
-      el.timer.classList.remove('show');
-      toast('極速限時關閉');
+  el.btnRestart.addEventListener('click', () => {
+    Sound.unlock();
+    newGame();
+  });
+  el.btnPrev.addEventListener('click', () => stepReplay(-1));
+  el.btnNext.addEventListener('click', () => stepReplay(1));
+  el.log.addEventListener('click', e => {
+    const li = e.target.closest('li[data-k]');
+    if (!li) return;
+    if (!G.over) {
+      toast('對局結束後即可點選覆盤');
+      return;
     }
-    el.logMode.textContent = modeLabel();
+    enterReplay(Number(li.dataset.k));
   });
 
-  el.optXray.addEventListener('change', () => {
-    G.xray = el.optXray.checked;
-    savePrefs();
-    updateChips();
-    if (G.xray) {
-      el.xrayInfo.hidden = false;
-      el.xrayInfo.innerHTML = '<b>X-Ray 已開啟</b> 電腦評估時於空格標示 Minimax 分數';
-    } else {
-      clearXray();
-      el.xrayInfo.hidden = true;
-    }
-  });
-
-  el.btnSound.addEventListener('click', () => {
-    G.sound = !G.sound;
-    Sound.setEnabled(G.sound, true);
-    savePrefs();
-    updateChips();
-    toast(G.sound ? '音效已開啟' : '已靜音');
-  });
-
-  el.btnRestart.addEventListener('click', () => { Sound.unlock(); newGame(); });
-
-  // 重置戰績：兩段式確認（不使用原生 confirm）
   let resetArmed = 0;
   el.btnReset.addEventListener('click', () => {
     if (!resetArmed) {
@@ -1026,34 +1376,73 @@ function bindEvents() {
     el.btnReset.textContent = '重置戰績';
     Stats.reset();
     renderStats();
-    toast('戰績已重置');
+    toast('戰績、連平與徽章已重置');
   });
 
   el.btnAgain.addEventListener('click', () => newGame());
-  el.btnClose.addEventListener('click', () => hideOverlay());
-  el.overlay.addEventListener('click', e => { if (e.target === el.overlay) hideOverlay(); });
+  el.btnReview.addEventListener('click', () => {
+    closeOverlay(el.overlay);
+    enterReplay(G.blunderPly > 0 ? G.blunderPly : G.snaps.length - 1);
+  });
+  el.overlay.addEventListener('click', e => { if (e.target === el.overlay) closeOverlay(el.overlay); });
 
-  // 鍵盤：1–9 落子（由左上到右下）、R 重開、Esc 關閉浮層
   document.addEventListener('keydown', e => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (!el.overlay.hidden) {
-      if (e.key === 'Escape') hideOverlay();
+    const k = e.key.toLowerCase();
+    if (!el.rules.hidden) {
+      if (k === 'escape' || k === 'h' || k === '?') closeOverlay(el.rules);
       return;
     }
-    if (/^[1-9]$/.test(e.key)) onCellClick(Number(e.key) - 1);
-    else if (e.key === 'r' || e.key === 'R') newGame();
+    if (!el.overlay.hidden) {
+      if (k === 'escape') closeOverlay(el.overlay);
+      else if (k === 'r') newGame();
+      return;
+    }
+    if (/^[1-9]$/.test(k)) {
+      onCellClick(Number(k) - 1);
+      return;
+    }
+    if (k in KEYMAP) {
+      onCellClick(KEYMAP[k]);
+      return;
+    }
+    switch (k) {
+      case 'r': Sound.unlock(); newGame(); break;
+      case 'x': setXray(!G.xray); break;
+      case 'm': toggleSound(); break;
+      case 't': toggleTheme(); break;
+      case 'h':
+      case '?': openRules(); break;
+      case 'arrowleft':
+        if (G.over) { e.preventDefault(); stepReplay(-1); }
+        break;
+      case 'arrowright':
+        if (G.over) { e.preventDefault(); stepReplay(1); }
+        break;
+      case 'home':
+        if (G.over) { e.preventDefault(); enterReplay(0); }
+        break;
+      case 'end':
+        if (G.over) { e.preventDefault(); enterReplay(G.snaps.length - 1); }
+        break;
+      default: break;
+    }
   });
 
-  // 視窗縮放時重畫勝利連線
   let rz = 0;
   window.addEventListener('resize', () => {
     clearTimeout(rz);
-    rz = setTimeout(() => { if (G.over && G.winLine) drawWinLine(G.winLine.line, G.winLine.player, true); }, 80);
+    rz = setTimeout(() => {
+      const N = G.snaps.length - 1;
+      if (G.over && G.winLines.length && (G.replay ?? N) === N) drawWinLines(G.winLines, true);
+    }, 80);
   });
 }
 
 function init() {
+  applyTheme();
   buildBoard();
+  buildVortexRing();
   Stats.load();
   renderStats();
   Sound.setEnabled(G.sound);
