@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#EAF5FC">
+  <meta name="description" content="1142959_HW06 — 井字棋 Tic-Tac-Toe：Minimax + Alpha-Beta 不敗 AI、動態消失模式、極速限時與 AI 評分透視。">
+  <title>1142959_HW06</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23DDF0FB'/%3E%3Cpath d='M18 18l12 12M30 18L18 30' stroke='%234FA6D8' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='42' cy='42' r='8' fill='none' stroke='%23E9998A' stroke-width='5'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+
+    <!-- ===== 頂部：專案標題與模式狀態 ===== -->
+    <header class="topbar card">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 40 40">
+            <path d="M14 4v32M26 4v32M4 14h32M4 26h32" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>1142959_HW06</h1>
+          <p class="sub">Tic-Tac-Toe · Minimax AI</p>
+        </div>
+      </div>
+      <div class="top-right">
+        <div class="chips" id="modeStatus" aria-live="polite">
+          <span class="chip chip-mode" id="chipMode">經典不敗</span>
+          <span class="chip chip-blitz" id="chipBlitz" hidden>限時 5s</span>
+          <span class="chip chip-xray" id="chipXray" hidden>X-Ray</span>
+        </div>
+        <button class="icon-btn" id="btnSound" type="button" aria-label="靜音切換" title="靜音切換">
+          <svg class="ico-on" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path class="wave" d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg>
+          <svg class="ico-off" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path class="wave" d="M16 9.5l5 5M21 9.5l-5 5"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- ===== 控制面板：模式 / 開關 ===== -->
+    <section class="controls card" aria-label="遊戲設定">
+      <div class="segmented" id="modeSwitch" role="radiogroup" aria-label="遊戲模式">
+        <span class="seg-glider" aria-hidden="true"></span>
+        <button class="seg" type="button" data-mode="classic" role="radio" aria-checked="true">
+          經典不敗<small>Classic</small>
+        </button>
+        <button class="seg" type="button" data-mode="infinity" role="radio" aria-checked="false">
+          動態消失<small>Infinity</small>
+        </button>
+      </div>
+      <div class="toggles">
+        <label class="toggle">
+          <input type="checkbox" id="optBlitz">
+          <span class="switch" aria-hidden="true"></span>
+          <span class="t-label">極速限時<small>每步 5 秒</small></span>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" id="optXray">
+          <span class="switch" aria-hidden="true"></span>
+          <span class="t-label">顯示 AI 評分<small>X-Ray</small></span>
+        </label>
+      </div>
+    </section>
+
+    <!-- ===== 棋盤區 ===== -->
+    <section class="board-card card" aria-label="棋盤">
+      <div class="turn-bar">
+        <div class="player-tag" id="tagX"><span class="dot x"></span><b>玩家 X</b><small>先手</small></div>
+        <div class="status" id="status" aria-live="polite">輪到你落子</div>
+        <div class="player-tag right" id="tagO"><small>後手</small><b>電腦 O</b><span class="dot o"></span></div>
+      </div>
+
+      <div class="timer" id="timer" aria-hidden="true">
+        <div class="timer-track"><div class="timer-fill" id="timerFill"></div></div>
+        <span class="timer-text" id="timerText">5.0s</span>
+      </div>
+
+      <div class="board-wrap" id="boardWrap">
+        <div class="board" id="board" role="grid" aria-label="井字棋棋盤"></div>
+        <svg class="win-overlay" id="winOverlay" aria-hidden="true"></svg>
+      </div>
+
+      <div class="xray-info" id="xrayInfo" hidden></div>
+    </section>
+
+    <!-- ===== 戰績與落子紀錄 ===== -->
+    <section class="records card" aria-label="戰績與紀錄">
+      <div class="stats">
+        <div class="stat win"><span class="num" id="stWin">0</span><span class="lbl">勝</span></div>
+        <div class="stat draw"><span class="num" id="stDraw">0</span><span class="lbl">平</span></div>
+        <div class="stat loss"><span class="num" id="stLoss">0</span><span class="lbl">負</span></div>
+        <div class="stat unbeaten"><span class="num" id="stUnbeaten">0</span><span class="lbl">電腦不敗</span></div>
+      </div>
+
+      <div class="log-head">
+        <span>落子紀錄</span>
+        <span class="log-mode" id="logMode">經典 · 一般</span>
+      </div>
+      <ol class="log" id="log"></ol>
+
+      <div class="actions">
+        <button class="btn primary" id="btnRestart" type="button">重新開局</button>
+        <button class="btn ghost" id="btnReset" type="button">重置戰績</button>
+      </div>
+    </section>
+
+    <footer class="foot">1142959_HW06 · 純前端靜態網頁 · 鍵盤 1–9 落子、R 重新開局</footer>
+  </div>
+
+  <!-- ===== 結果浮層卡片（取代 alert） ===== -->
+  <div class="overlay" id="overlay" hidden>
+    <div class="result-card" role="dialog" aria-modal="true" aria-labelledby="resultTitle">
+      <div class="result-icon" id="resultIcon"></div>
+      <h2 id="resultTitle">平手</h2>
+      <p id="resultDesc"></p>
+      <div class="result-stats" id="resultStats"></div>
+      <div class="result-actions">
+        <button class="btn primary" id="btnAgain" type="button">再來一局</button>
+        <button class="btn ghost" id="btnClose" type="button">查看棋盤</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="script.js"></script>
+</body>
+</html>
