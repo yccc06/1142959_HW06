@@ -191,6 +191,9 @@ kbd {
 .title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .brand-text h1 {
   margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 1.28rem;
   letter-spacing: .02em;
   color: var(--text-strong);
@@ -250,6 +253,10 @@ kbd {
 .icon-btn .ico-off, .icon-btn.muted .ico-on { display: none; }
 .icon-btn.muted .ico-off { display: block; }
 .icon-btn.muted .body { fill: var(--surface-2); }
+#btnMusic .ico-on .body { fill: var(--violet-soft); stroke: var(--violet); }
+#btnMusic .ico-on path { stroke: var(--violet); }
+#btnMusic:not(.muted) .ico-on { animation: sway 2.4s ease-in-out infinite; transform-origin: 50% 80%; }
+@keyframes sway { 50% { transform: rotate(-6deg); } }
 .ico-moon { display: none; }
 :root[data-theme="dark"] .ico-sun { display: none; }
 :root[data-theme="dark"] .ico-moon { display: block; }
@@ -965,9 +972,17 @@ kbd {
   .keys span:nth-child(odd) { margin-top: 6px; }
 }
 
+@media (max-width: 420px) {
+  .topbar { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "title icons" "chips icons"; padding-left: 14px; }
+  .logo { display: none; }
+}
+
 @media (max-width: 380px) {
   .chips .chip-xray { display: none; }
   .t-label small { display: none; }
+  .icon-group { gap: 3px; }
+  .icon-btn { width: 32px; height: 32px; }
+  .brand-text h1 { font-size: .96rem; }
 }
 
 @media (max-height: 560px) and (orientation: landscape) {

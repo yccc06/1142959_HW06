@@ -327,6 +327,7 @@ const Sound = (() => {
       if (v && fromGesture) ensure();
     },
     unlock() { ensure(); },
+    audio() { return ensure() ? { ctx, master } : null; },
     place(p) {
       const f = p === 'X' ? 880 : 659.25;
       tone({ freq: f, dur: 0.22, vol: 0.2 });
@@ -360,6 +361,198 @@ const Sound = (() => {
     badge() {
       [1046.5, 1318.5, 1568, 2093].forEach((f, k) =>
         tone({ freq: f, type: 'triangle', start: 0.5 + k * 0.08, dur: 0.5, vol: 0.07 }));
+    },
+  };
+})();
+
+const Music = (() => {
+  const VOL = 0.32;
+  const THEMES = {
+    classic: {
+      bpm: 66,
+      chords: [[48, 55, 64, 71], [45, 52, 60, 67], [41, 48, 57, 64], [43, 50, 59, 62]],
+      scale: [60, 62, 64, 67, 69, 72, 74, 76, 79],
+      density: 0.3,
+      arp: false,
+    },
+    infinity: {
+      bpm: 74,
+      chords: [[45, 52, 60, 64], [41, 48, 57, 60], [48, 55, 64, 67], [43, 50, 59, 62]],
+      scale: [57, 60, 62, 64, 67, 69, 72, 74, 76],
+      density: 0.4,
+      arp: false,
+    },
+    vortex: {
+      bpm: 82,
+      chords: [[50, 57, 62, 65], [48, 55, 60, 64], [46, 53, 58, 62], [48, 55, 60, 67]],
+      scale: [62, 65, 67, 69, 72, 74, 77, 79, 81],
+      density: 0.55,
+      arp: true,
+    },
+  };
+
+  let wanted = false;
+  let playing = false;
+  let theme = 'classic';
+  let timer = 0;
+  let stopTimer = 0;
+  let nextTime = 0;
+  let step = 0;
+  let nodes = null;
+
+  const midi = m => 440 * Math.pow(2, (m - 69) / 12);
+
+  function build(a) {
+    const { ctx } = a;
+    const bus = ctx.createGain();
+    bus.gain.value = 0.0001;
+    const tone = ctx.createBiquadFilter();
+    tone.type = 'lowpass';
+    tone.frequency.value = 2400;
+    tone.Q.value = 0.4;
+    const verb = ctx.createConvolver();
+    const len = Math.floor(ctx.sampleRate * 2.6);
+    const ir = ctx.createBuffer(2, len, ctx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = ir.getChannelData(ch);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.6);
+    }
+    verb.buffer = ir;
+    const wet = ctx.createGain();
+    wet.gain.value = 0.42;
+    const echo = ctx.createDelay(1);
+    const fb = ctx.createGain();
+    fb.gain.value = 0.28;
+    echo.connect(fb);
+    fb.connect(echo);
+    const echoOut = ctx.createGain();
+    echoOut.gain.value = 0.22;
+    echo.connect(echoOut);
+
+    bus.connect(tone);
+    tone.connect(a.master);
+    tone.connect(verb);
+    verb.connect(wet);
+    wet.connect(a.master);
+    echoOut.connect(tone);
+    return { bus, echo };
+  }
+
+  function voice(ctx, dest, freq, t, dur, { type = 'sine', vol = 0.1, attack = 0.01, detune = 0 } = {}) {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t);
+    osc.detune.setValueAtTime(detune, t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(vol, t + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(g);
+    g.connect(dest);
+    osc.start(t);
+    osc.stop(t + dur + 0.1);
+  }
+
+  function schedule(ctx, t) {
+    const th = THEMES[theme];
+    const eighth = 60 / th.bpm / 2;
+    const bar = Math.floor(step / 8);
+    const chord = th.chords[Math.floor(bar / 2) % th.chords.length];
+    const inBar = step % 8;
+    const { bus, echo } = nodes;
+
+    if (step % 16 === 0) {
+      const len = eighth * 16 + 1.2;
+      chord.forEach(n => {
+        voice(ctx, bus, midi(n), t, len, { type: 'sine', vol: 0.05, attack: 1.4, detune: -5 });
+        voice(ctx, bus, midi(n), t, len, { type: 'triangle', vol: 0.025, attack: 1.8, detune: 6 });
+      });
+    }
+    if (inBar === 0 || inBar === 5) {
+      voice(ctx, bus, midi(chord[0] - 12), t, eighth * 3.5, { type: 'sine', vol: inBar === 0 ? 0.11 : 0.07, attack: 0.03 });
+    }
+
+    let note = null;
+    if (th.arp) {
+      const pattern = [0, 1, 2, 3, 2, 1, 3, 2];
+      if (inBar !== 7 || Math.random() < 0.5) note = chord[pattern[inBar]] + 12;
+    } else if (Math.random() < th.density) {
+      note = th.scale[Math.floor(Math.random() * th.scale.length)];
+    }
+    if (note != null) {
+      const v = 0.035 + Math.random() * 0.025;
+      voice(ctx, bus, midi(note), t, 0.9, { type: 'triangle', vol: v, attack: 0.008 });
+      voice(ctx, echo, midi(note), t, 0.6, { type: 'sine', vol: v * 0.6, attack: 0.008 });
+    }
+    if (inBar === 4 && Math.random() < 0.5) {
+      voice(ctx, bus, midi(th.scale[th.scale.length - 1] + 12), t, 1.6, { type: 'sine', vol: 0.012, attack: 0.02 });
+    }
+    echo.delayTime.setValueAtTime(eighth * 1.5, t);
+  }
+
+  function tick() {
+    const a = Sound.audio();
+    if (!a || !nodes) return;
+    const { ctx } = a;
+    if (nextTime < ctx.currentTime - 0.1) nextTime = ctx.currentTime + 0.05;
+    while (nextTime < ctx.currentTime + 0.25) {
+      schedule(ctx, nextTime);
+      nextTime += 60 / THEMES[theme].bpm / 2;
+      step++;
+    }
+  }
+
+  function fadeTo(value, sec) {
+    const a = Sound.audio();
+    if (!a || !nodes) return;
+    const g = nodes.bus.gain;
+    const now = a.ctx.currentTime;
+    g.cancelScheduledValues(now);
+    g.setValueAtTime(Math.max(g.value, 0.0001), now);
+    g.exponentialRampToValueAtTime(Math.max(value, 0.0001), now + sec);
+  }
+
+  function play() {
+    if (playing) return;
+    const a = Sound.audio();
+    if (!a) return;
+    if (!nodes) nodes = build(a);
+    clearTimeout(stopTimer);
+    playing = true;
+    step = 0;
+    nextTime = a.ctx.currentTime + 0.1;
+    fadeTo(VOL, 2);
+    clearInterval(timer);
+    timer = setInterval(tick, 60);
+    tick();
+  }
+
+  function halt(sec = 0.8) {
+    if (!playing) return;
+    playing = false;
+    fadeTo(0.0001, sec);
+    clearTimeout(stopTimer);
+    stopTimer = setTimeout(() => {
+      if (!playing) clearInterval(timer);
+    }, sec * 1000 + 100);
+  }
+
+  return {
+    get on() { return wanted; },
+    set(on, canStart) {
+      wanted = on;
+      if (on && canStart) play();
+      else if (!on) halt();
+    },
+    resume() { if (wanted) play(); },
+    pause() { halt(0.4); },
+    setTheme(mode) {
+      if (THEMES[mode]) theme = mode;
+    },
+    duck() {
+      if (!playing) return;
+      fadeTo(VOL * 0.35, 0.4);
+      setTimeout(() => { if (playing) fadeTo(VOL, 2.5); }, 2600);
     },
   };
 })();
@@ -431,7 +624,7 @@ const el = {
   dash: $('dash'), dEval: $('dEval'), dNodes: $('dNodes'), dPrunes: $('dPrunes'), dTime: $('dTime'), dTimeLabel: $('dTimeLabel'),
   timer: $('timer'), timerFill: $('timerFill'), timerText: $('timerText'),
   modeSwitch: $('modeSwitch'), optBlitz: $('optBlitz'), optXray: $('optXray'),
-  btnSound: $('btnSound'), btnTheme: $('btnTheme'), btnRules: $('btnRules'),
+  btnSound: $('btnSound'), btnMusic: $('btnMusic'), btnTheme: $('btnTheme'), btnRules: $('btnRules'),
   chipMode: $('chipMode'), chipBlitz: $('chipBlitz'), chipXray: $('chipXray'),
   badgePill: $('badgePill'), badgeName: $('badgeName'),
   stWin: $('stWin'), stDraw: $('stDraw'), stDrawLbl: $('stDrawLbl'), stLoss: $('stLoss'), stUnbeaten: $('stUnbeaten'),
@@ -603,6 +796,8 @@ function updateChips() {
   el.optXray.checked = G.xray;
   el.btnSound.classList.toggle('muted', !G.sound);
   el.btnSound.setAttribute('aria-pressed', String(!G.sound));
+  el.btnMusic.classList.toggle('muted', !G.music);
+  el.btnMusic.setAttribute('aria-pressed', String(G.music));
   el.boardWrap.classList.toggle('vortex', G.mode === 'vortex');
   document.body.classList.toggle('blitz-on', G.blitz);
   el.dTimeLabel.innerHTML = '耗時<span class="dk-extra"> · ' +
@@ -910,13 +1105,15 @@ function closeOverlay(node, instant = false) {
   }, 220);
 }
 
-const prefs = Store.read(CONFIG.KEY_PREFS, { mode: 'classic', blitz: false, xray: false, sound: true, theme: 'light' });
+const prefs = Store.read(CONFIG.KEY_PREFS, { mode: 'classic', blitz: false, xray: false, sound: true, music: true, theme: 'light' });
 
 const G = {
   mode: MODES[prefs.mode] ? prefs.mode : 'classic',
   blitz: !!prefs.blitz,
   xray: !!prefs.xray,
   sound: prefs.sound !== false,
+  music: prefs.music !== false,
+  audioReady: false,
   theme: prefs.theme === 'dark' ? 'dark' : 'light',
   st: Engine.initial(),
   over: false,
@@ -933,7 +1130,7 @@ const G = {
 const initialValues = {};
 
 function savePrefs() {
-  Store.write(CONFIG.KEY_PREFS, { mode: G.mode, blitz: G.blitz, xray: G.xray, sound: G.sound, theme: G.theme });
+  Store.write(CONFIG.KEY_PREFS, { mode: G.mode, blitz: G.blitz, xray: G.xray, sound: G.sound, music: G.music, theme: G.theme });
 }
 
 function newGame() {
@@ -1120,6 +1317,7 @@ function endGame(result, lines, reason) {
   el.board.classList.add('finished');
 
   const unlocked = Stats.record(result, G.mode);
+  Music.duck();
   renderStats(result);
   updateTurnUI();
 
@@ -1272,6 +1470,7 @@ function onTimeout() {
 function setMode(mode) {
   if (mode === G.mode || !MODES[mode]) return;
   G.mode = mode;
+  Music.setTheme(mode);
   savePrefs();
   newGame();
   const msg = {
@@ -1306,10 +1505,35 @@ function setXray(on) {
 
 function toggleSound() {
   G.sound = !G.sound;
-  Sound.setEnabled(G.sound, true);
+  G.audioReady = true;
+  if (G.sound) {
+    Sound.setEnabled(true, true);
+    Music.resume();
+  } else {
+    Music.pause();
+    Sound.setEnabled(false);
+  }
   savePrefs();
   updateChips();
-  toast(G.sound ? '音效已開啟' : '已靜音');
+  toast(G.sound ? '音效已開啟' : '已靜音（含背景音樂）');
+}
+
+function toggleMusic() {
+  G.music = !G.music;
+  G.audioReady = true;
+  Music.set(G.music, G.sound);
+  savePrefs();
+  updateChips();
+  if (!G.music) toast('背景音樂關閉');
+  else toast(G.sound ? '背景音樂開啟' : '背景音樂已開啟，目前為靜音狀態（按 M 取消）');
+}
+
+function unlockAudio() {
+  if (G.audioReady) return;
+  G.audioReady = true;
+  if (!G.sound) return;
+  Sound.unlock();
+  if (G.music) Music.resume();
 }
 
 function toggleTheme() {
@@ -1333,6 +1557,14 @@ function bindEvents() {
   el.optBlitz.addEventListener('change', () => setBlitz(el.optBlitz.checked));
   el.optXray.addEventListener('change', () => setXray(el.optXray.checked));
   el.btnSound.addEventListener('click', toggleSound);
+  el.btnMusic.addEventListener('click', toggleMusic);
+  document.addEventListener('pointerdown', unlockAudio, true);
+  document.addEventListener('keydown', unlockAudio, true);
+  document.addEventListener('visibilitychange', () => {
+    if (!G.audioReady || !G.sound) return;
+    if (document.hidden) Music.pause();
+    else Music.resume();
+  });
   el.btnTheme.addEventListener('click', toggleTheme);
   el.btnRules.addEventListener('click', openRules);
   el.btnRulesClose.addEventListener('click', () => closeOverlay(el.rules));
@@ -1410,6 +1642,7 @@ function bindEvents() {
       case 'r': Sound.unlock(); newGame(); break;
       case 'x': setXray(!G.xray); break;
       case 'm': toggleSound(); break;
+      case 'b': toggleMusic(); break;
       case 't': toggleTheme(); break;
       case 'h':
       case '?': openRules(); break;
@@ -1446,6 +1679,8 @@ function init() {
   Stats.load();
   renderStats();
   Sound.setEnabled(G.sound);
+  Music.setTheme(G.mode);
+  Music.set(G.music, false);
   bindEvents();
   newGame();
 }
