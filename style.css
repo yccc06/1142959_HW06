@@ -886,18 +886,7 @@ kbd {
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
-@media (max-width: 860px) {
-  :root { --gap: 9px; }
-  body.blitz-on { --t: 22px; }
-  .app {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto;
-    grid-template-areas: "top" "controls" "board" "records" "foot";
-    padding: 9px 12px calc(9px + env(safe-area-inset-bottom));
-    align-content: start;
-    max-width: 560px;
-    --board: clamp(200px, min(calc(100vw - 48px), calc(100dvh - 500px - var(--t))), 480px);
-  }
+@media (max-width: 860px), (max-height: 560px) and (orientation: landscape) {
   .topbar {
     grid-template-columns: auto minmax(0, 1fr) auto;
     grid-template-areas: "logo title icons" "logo chips icons";
@@ -917,7 +906,20 @@ kbd {
   .icon-group { grid-area: icons; gap: 4px; }
   .icon-btn { width: 34px; height: 34px; border-radius: 10px; }
   .icon-btn svg { width: 19px; height: 19px; }
+}
 
+@media (max-width: 860px) {
+  :root { --gap: 9px; }
+  body.blitz-on { --t: 22px; }
+  .app {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    grid-template-areas: "top" "controls" "board" "records" "foot";
+    padding: 9px 12px calc(9px + env(safe-area-inset-bottom));
+    align-content: start;
+    max-width: 560px;
+    --board: clamp(200px, min(calc(100vw - 48px), calc(100dvh - 500px - var(--t))), 480px);
+  }
   .controls { padding: 8px; gap: 7px; border-radius: 20px; }
   .seg { padding: 5px 2px; font-size: .8rem; }
   .seg small { font-size: .6rem; }
@@ -971,12 +973,28 @@ kbd {
 @media (max-height: 560px) and (orientation: landscape) {
   .app {
     grid-template-columns: minmax(0, 1fr) 320px;
+    grid-template-rows: auto auto 1fr;
     grid-template-areas: "board top" "board controls" "board records";
     max-width: none;
     align-content: center;
     --board: calc(100dvh - 160px - var(--t));
   }
   .foot { display: none; }
+}
+
+@media (min-width: 861px) and (max-height: 560px) and (orientation: landscape) {
+  .app {
+    grid-template-columns: minmax(0, 1fr) 340px;
+    max-width: 1060px;
+    padding: 12px 20px;
+    gap: 12px;
+    --board: clamp(180px, calc(100dvh - 236px - var(--t)), 450px);
+  }
+  .controls { padding: 10px; gap: 8px; }
+  .records { padding: 10px; gap: 8px; }
+  .log { min-height: 60px; }
+  .turn-bar, .evalbar, .timer, .dash { max-width: max(var(--board), 460px); }
+  .chips .chip-xray { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
